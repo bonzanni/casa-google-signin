@@ -19,7 +19,7 @@ from contextlib import contextmanager
 import pytest
 import requests
 
-from casa_google_signin.testing import NetworkBlocked, network_guard
+from casa_google_signin.testing import NetworkBlocked, is_this_machine, network_guard
 
 REVOKE_URLS = [
     "https://oauth2.googleapis.com/revoke?token=x",
@@ -74,6 +74,47 @@ def test_a_server_on_this_machine_is_reachable_through_every_client(host):
                 socket.create_connection(("192.0.2.1", 9), timeout=1)
         assert guard.attempts == ["http://192.0.2.1:9/elsewhere", "192.0.2.1"]   # the lookup
     assert seen == ["GET /urlopen HTTP/1.1", "GET /requests HTTP/1.1", "GET /http-client HTTP/1.1"]
+
+
+def test_a_host_given_as_bytes_is_judged_like_text():
+    """The MCP client (httpx2) resolves names as bytes (b"localhost"), and a
+    socket address may carry its host as bytes."""
+    import anyio
+    import httpx2
+
+    async def fetch(url):
+        async with httpx2.AsyncClient(timeout=5) as client:
+            return (await client.get(url)).text
+
+    with _loopback_proxy(_LOCAL_OK) as (url, seen):
+        port = int(url.rsplit(":", 1)[1])
+        with network_guard() as guard:
+            assert anyio.run(fetch, f"http://localhost:{port}/async") == "local"
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            try:
+                sock.connect((b"127.0.0.1", port))
+                sock.sendall(b"GET /raw HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert sock.recv(4096).endswith(b"local")
+            finally:
+                sock.close()
+            guard.check()
+            other = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                with pytest.raises(NetworkBlocked):
+                    other.connect((b"192.0.2.1", 9))      # documentation-only, never routed
+            finally:
+                other.close()
+        assert guard.attempts == [(b"192.0.2.1", 9)]
+    assert seen == ["GET /async HTTP/1.1", "GET /raw HTTP/1.1"]
+
+
+@pytest.mark.parametrize("host, local", [
+    (b"localhost", True), (b"127.0.0.2", True), (b"::1", True),
+    (b"192.0.2.1", False), (b"oauth2.googleapis.com", False), (b"\xff\xfe", False),
+])
+def test_a_bytes_host_is_read_as_ascii(host, local):
+    assert is_this_machine(host) is local
 
 
 @pytest.mark.parametrize("form", ["positional", "keyword"])

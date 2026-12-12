@@ -48,7 +48,14 @@ def _proxy_names() -> list[str]:
 def is_this_machine(host) -> bool:
     """The one test of "this machine", for URLs, name lookups and sockets:
     localhost, or an IP literal that is a loopback address (127.0.0.0/8, ::1).
-    (A Unix socket is this machine too; the socket check tests its family.)"""
+    (A Unix socket is this machine too; the socket check tests its family.)
+    A host given as bytes (as some clients resolve names) is read as ASCII;
+    bytes that are not ASCII are not this machine."""
+    if isinstance(host, (bytes, bytearray)):
+        try:
+            host = bytes(host).decode("ascii")
+        except UnicodeDecodeError:
+            return False
     if not isinstance(host, str):
         return False
     if host.lower() == "localhost":
