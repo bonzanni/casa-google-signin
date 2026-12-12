@@ -59,6 +59,11 @@ class SignIn:
     drops there what it built. If it raises, the call or the erase that
     left service goes on.
 
+    Both hooks can run under the sign-in lock, and `on_leave`, in an erase,
+    inside the plugin's `EraseConfig.outer_context`. Neither waits for a
+    lock the plugin holds while it calls the sign-in, the one
+    `outer_context` tries included: it may try such a lock once.
+
     What either hook raises is named by its type alone, never its text, in
     every answer and every log line: the text is the plugin's, a token
     included.

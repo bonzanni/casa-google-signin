@@ -72,7 +72,8 @@ failed; the stored sign-in is kept, and the next call tries again. It must
 not call Google. `on_leave` runs each time the process stops serving, because
 the sign-in was erased, replaced by another session's, or is gone: the plugin
 drops there what it built. If it raises, the call or the erase that left
-service goes on.
+service goes on. Both can run under the sign-in lock, which limits the locks
+they may wait for: see "The erase and a plugin's own locks".
 
 Both hooks follow one rule: what a hook raises is named by its type, never by
 its text, in everything the agent is answered and everything logged. The text
@@ -134,9 +135,62 @@ released.
   library says comes from `PluginConfig.texts`, built for the product by
   default.
 - `EraseConfig` (`PluginConfig.erase`): what a plugin adds to an erase: file
-  names to keep, a lock to hold around it, a sentence for the report.
+  names to keep, work that an erase must not interrupt, a lock to hold while
+  the files are deleted, a sentence for the report. See "The erase and a
+  plugin's own locks".
 - The settings are read from the environment at `startup()`:
   `<PREFIX>_CLIENT_ID`, `<PREFIX>_CLIENT_SECRET` and `<PREFIX>_USER_EMAIL`.
+
+### The erase and a plugin's own locks
+
+A plugin that stores nothing but the sign-in passes no `EraseConfig`. One with
+data of its own names what an erase has to respect:
+
+| Field | What it is |
+|---|---|
+| `extra_keep` | Names in the data directory that no erase deletes: the plugin's own lock files. |
+| `outer_context` | Work that an erase must not interrupt (a send, say). A context manager made for the data directory that tries the plugin's own lock once and yields whether it got it. |
+| `outer_busy_text` | What is running, as it fits after "Nothing was erased: ". |
+| `walk_context` | A context manager held while the files are deleted: the plugin's lock on its own files. |
+| `report_note` | A sentence added to the report of an erase. |
+
+An erase takes its locks in one order, and lets them go in the reverse order:
+
+1. The sign-in lock, waited for up to 5 seconds, with nothing else held. If
+   a sign-in step of another session still holds it then, nothing was erased.
+2. Under it, `outer_context`, tried once and never waited for. If the work
+   is running, nothing was erased: no epoch is raised, the sign-in lock is
+   let go at once, and the process goes on serving.
+3. The full erase raises the sign-in epoch and takes the process out of
+   service (`on_leave`).
+4. `walk_context`, waited for; then `before_delete`; then the files are
+   deleted.
+
+While the erase waits at step 1 it holds nothing of the plugin's. The
+plugin's work starts and ends during that wait as if no erase had begun, and
+the erase finds it at step 2. Work is never left waiting for its lock behind
+an erase that has not raised the epoch yet, to run once the erase has
+answered "complete".
+
+What the hooks keep to, so that an erase and the plugin's work never wait
+for each other:
+
+- `outer_context` answers at once: one attempt at the plugin's lock, never a
+  wait, and no call to `require`, `setup`, `collect` or `erase`. The erase
+  holds the sign-in lock while it asks.
+- Whoever holds the lock `walk_context` takes does not, while holding it,
+  wait for the sign-in lock (it calls none of the four) or for the lock
+  `outer_context` tries. The erase holds both while it waits for this one.
+- `on_activate` and `on_leave` can run under the sign-in lock, and
+  `on_leave`, in an erase, inside `outer_context`. Neither waits for a lock
+  the plugin holds while it calls the sign-in, the one `outer_context` tries
+  included. Trying such a lock once is fine.
+
+With these, every wait goes one way: for the plugin's own lock holding
+nothing of the sign-in, for the sign-in lock, and last for the walk lock.
+The erase takes the plugin's own lock out of that order, and for that reason
+only tries it. So the plugin's work may hold its own lock while it calls
+`require()`.
 
 ### Testing a plugin
 

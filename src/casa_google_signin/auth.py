@@ -216,7 +216,10 @@ class GoogleAuth:
         # assigns it and rebuilds there whatever it derives from the grant,
         # so a failure raises inside `activate`, before any caller acks a
         # sign-in on the strength of it. It must not call Google: an
-        # activation can run under the sign-in lock.
+        # activation can run under the sign-in lock. For the same reason it
+        # never waits for a lock the plugin holds while it calls the
+        # sign-in, the one its erase's outer context tries included: it may
+        # try such a lock once.
         self.on_activate = None
         # Run instead of `deactivate` when `on_activate` raised: `Service`
         # puts its `leave` here, which takes the process out of service and

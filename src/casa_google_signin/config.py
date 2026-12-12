@@ -86,17 +86,36 @@ class McpConfig:
 @dataclass(frozen=True)
 class EraseConfig:
     """What a plugin adds to the erase of its data directory. Every field is
-    optional: a plugin that stores nothing but the sign-in passes none."""
+    optional: a plugin that stores nothing but the sign-in passes none.
+
+    An erase takes the sign-in lock first, waited for with nothing else
+    held; under it `outer_context`, tried once; then, after the epoch,
+    `walk_context`. Each is let go inside the one taken before it. The two
+    contexts keep to the rules below so that no wait of an erase and no wait
+    of the plugin's can ever be for each other: the plugin's work may then
+    hold its own lock while it calls the sign-in."""
     # Names in the data directory that no erase deletes, beside the sign-in
     # lock and the epoch: the plugin's own lock files. Never a sign-in file.
     extra_keep: frozenset[str] = frozenset()
-    # Entered first, before the sign-in lock, and tried once: yields False
-    # when work that must not be interrupted is running, and the erase then
-    # changes nothing and answers with `outer_busy_text`.
+    # Entered under the sign-in lock, once the erase has waited for that
+    # with nothing of the plugin's held, and tried once: yields False when
+    # work that must not be interrupted is running, and the erase then
+    # changes nothing, lets the sign-in lock go and answers with
+    # `outer_busy_text`. Yielding True, it keeps that work from starting
+    # until it is left.
+    #
+    # It must answer at once: one attempt at the plugin's own lock, never a
+    # wait, and no call to the sign-in (`require`, `setup`, `collect`,
+    # `erase`). The erase holds the sign-in lock while it asks, and whoever
+    # holds the plugin's lock may be waiting for the sign-in lock.
     outer_context: Callable[[Path], ContextManager[bool]] | None = None
     # What is running, as it fits after "Nothing was erased: ".
     outer_busy_text: str = ""
-    # Held around the deletion walk, inside the sign-in lock.
+    # Held around the deletion walk, inside the sign-in lock and
+    # `outer_context`. It may wait for its lock. Whoever else holds that
+    # lock must not, while holding it, wait for the sign-in lock (call the
+    # sign-in) or for the lock `outer_context` tries: the erase holds both
+    # while it waits here.
     walk_context: Callable[[Path], ContextManager] | None = None
     # A sentence added to the report of an erase.
     report_note: str = ""

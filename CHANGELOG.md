@@ -50,7 +50,13 @@
   hooks. "Nothing held" only for a data directory that does not exist; one
   that cannot be inspected is an incomplete erase. The full erase raises the
   sign-in epoch before it deletes anything and takes the process out of
-  service.
+  service. An erase takes the sign-in lock first, waited for with nothing
+  else held; under it the plugin's `outer_context`, tried once and never
+  waited for (work that is running: nothing was erased, and the lock is let
+  go at once); then the epoch; then the plugin's `walk_context`. The
+  plugin's work is never left waiting for its own lock behind an erase that
+  is still waiting for the sign-in lock. The README says what the hooks keep
+  to so that no two of these waits are for each other.
 - `casa_google_signin.testing`: `FakeGoogleAccounts` (google-auth's refresh,
   the token endpoint and userinfo, answered by refresh token and OAuth
   client), `FakeCasa` (the real callback client over a temporary spool, and
