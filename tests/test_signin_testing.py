@@ -120,23 +120,30 @@ def _loopback_proxy():
             sock.close()
 
 
+_PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
 @pytest.fixture
 def https_proxy(monkeypatch):
-    """HTTPS_PROXY points at a loopback proxy; the socket guard alone would
-    see only a permitted local connection."""
-    for name in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy", "https_proxy",
-                 "ALL_PROXY", "all_proxy"):
+    """A loopback proxy, and `point()` to set HTTPS_PROXY at it. Through such
+    a proxy the socket guard alone would see only a permitted local
+    connection. Every proxy variable starts unset."""
+    for name in _PROXY_NAMES:
         monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     with _loopback_proxy() as (url, seen):
-        monkeypatch.setenv("HTTPS_PROXY", url)
-        yield url, seen
+        yield url, seen, lambda: monkeypatch.setenv("HTTPS_PROXY", url)
 
+
+# The guard clears proxy settings when it starts, so the requests tests set
+# one only once it is running: the requests hook is checked on its own.
 
 def test_a_request_to_google_through_a_loopback_proxy_is_refused_before_it_is_sent(https_proxy):
     from google.auth.transport.requests import Request
 
-    _, seen = https_proxy
+    _, seen, point = https_proxy
     with network_guard() as guard:
+        point()
         with pytest.raises(NetworkBlocked):
             Request()("https://oauth2.googleapis.com/token", method="POST",
                       body=b"grant_type=refresh_token", timeout=5)
@@ -146,8 +153,9 @@ def test_a_request_to_google_through_a_loopback_proxy_is_refused_before_it_is_se
 
 
 def test_a_revoke_through_a_loopback_proxy_is_recorded_and_never_sent(https_proxy):
-    _, seen = https_proxy
+    _, seen, point = https_proxy
     with network_guard() as guard:
+        point()
         with pytest.raises(NetworkBlocked):
             requests.post("https://oauth2.googleapis.com/revoke", data={"token": "x"}, timeout=5)
     assert seen == []
@@ -156,11 +164,38 @@ def test_a_revoke_through_a_loopback_proxy_is_recorded_and_never_sent(https_prox
 
 
 def test_a_request_to_this_machine_through_requests_still_goes_through(https_proxy):
-    url, seen = https_proxy
+    url, seen, point = https_proxy
     with network_guard() as guard:
+        point()
         assert requests.get(f"{url}/local", timeout=5).status_code == 403
     assert seen == ["GET /local HTTP/1.1"]
     guard.check()
+
+
+def test_a_proxy_set_before_the_guard_is_not_used_by_any_client(https_proxy):
+    """The MCP client (httpx2) has no hook of its own: with the proxy
+    settings cleared it connects to the real destination, which the socket
+    guard refuses."""
+    import httpx2
+
+    url, seen, point = https_proxy
+    point()
+    with network_guard() as guard:
+        with httpx2.Client(timeout=5) as client:
+            with pytest.raises((NetworkBlocked, httpx2.TransportError)):
+                client.get("https://calendarmcp.googleapis.com/mcp/v1")
+    assert seen == [], "the proxy was asked to reach Google"
+    assert guard.attempts == ["calendarmcp.googleapis.com"]
+    assert os.environ["HTTPS_PROXY"] == url
+
+
+@pytest.mark.parametrize("name", _PROXY_NAMES + tuple(n.lower() for n in _PROXY_NAMES))
+def test_proxy_settings_are_cleared_for_the_guard_and_restored_after(monkeypatch, name):
+    monkeypatch.setenv(name, "http://127.0.0.1:9")
+    with network_guard():
+        assert name not in os.environ
+        os.environ[name] = "http://127.0.0.1:8"      # set while running: dropped
+    assert os.environ[name] == "http://127.0.0.1:9"
 
 
 def test_a_name_lookup_for_another_host_is_refused():
