@@ -134,6 +134,32 @@ def test_copy_from_the_tagged_clean_checkout_vendors_exactly_the_manifest(tmp_pa
     assert got["tests/signin/conftest.py"] == (repo / "tests" / "conftest.py").read_bytes()
 
 
+def _load_vendor(repo):
+    """The library copy's tools/vendor.py, imported in this process."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("vendor_under_test", repo / "tools" / "vendor.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_copy_reads_back_what_it_wrote_and_reports_a_bad_write(tmp_path, monkeypatch):
+    """A write that lands wrong is reported by copy itself, before it returns."""
+    repo, plugin = make_library(tmp_path), make_plugin(tmp_path)
+    for name, value in GIT_ENV.items():
+        monkeypatch.setenv(name, value)
+    module = _load_vendor(repo)
+    real_write_bytes = Path.write_bytes
+
+    def write_bytes(path, data):
+        if path.as_posix().endswith("server/casa_google_signin/locks.py"):
+            data = data + b"# torn\n"
+        return real_write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    assert module.copy(plugin) == ["differs from the release: server/casa_google_signin/locks.py"]
+
+
 def test_copy_replaces_the_two_roots_entirely(tmp_path):
     repo, plugin = make_library(tmp_path), make_plugin(tmp_path)
     (plugin / "server" / "casa_google_signin").mkdir()
