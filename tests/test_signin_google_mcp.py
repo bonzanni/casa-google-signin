@@ -58,9 +58,14 @@ class Profile:
     read: str        # prompts ALLOW_ONCE / ALLOW_TOOL_ALWAYS / DENY_ONCE
 
 
+def _no_identity(credentials) -> str:
+    raise AssertionError("a call to Google's MCP server never asks whose grant it is")
+
+
 CALENDAR_LIKE = Profile(
     PluginConfig(
         product="Google Calendar",
+        slug="google-calendar",
         env_prefix="GOOGLE_CALENDAR",
         scopes=("https://www.googleapis.com/auth/calendar.calendarlist.readonly",
                 "https://www.googleapis.com/auth/calendar.events.freebusy",
@@ -68,6 +73,7 @@ CALENDAR_LIKE = Profile(
                 "https://www.googleapis.com/auth/calendar.events",
                 "openid",
                 "https://www.googleapis.com/auth/userinfo.email"),
+        identity=_no_identity,
         tools=ToolNames("setup_google_calendar", "google_calendar_auth_collect",
                         "erase_google_calendar", "erase_google_calendar_data"),
         mcp=McpConfig(
@@ -84,11 +90,13 @@ CALENDAR_LIKE = Profile(
 GMAIL_LIKE = Profile(
     PluginConfig(
         product="Gmail",
+        slug="gmail",
         env_prefix="GMAIL",
         scopes=("https://www.googleapis.com/auth/gmail.modify",
                 "https://www.googleapis.com/auth/gmail.compose",
                 "https://www.googleapis.com/auth/gmail.send",
                 "https://www.googleapis.com/auth/gmail.settings.basic"),
+        identity=_no_identity,
         tools=ToolNames("setup_gmail", "gmail_auth_collect", "erase_gmail",
                         "erase_gmail_data"),
         mcp=McpConfig(

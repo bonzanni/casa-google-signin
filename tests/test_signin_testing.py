@@ -172,6 +172,26 @@ def test_a_refusal_swallowed_by_the_code_still_fails_the_check():
         guard.check()
 
 
+@pytest.mark.parametrize("form", ["positional", "keyword"])
+def test_a_swallowed_revoke_is_seen_with_the_sign_in_world_installed(signin_world, no_network, form):
+    """The world's stand-in for Google wraps urlopen over the guard; a
+    revoke passed through it, in either of urlopen's forms, still reaches
+    the guard, also when the code under test hides whatever came back."""
+    url = "https://oauth2.googleapis.com/revoke?token=x"
+    request = urllib.request.Request(url, data=b"token=x")
+    try:
+        if form == "keyword":
+            urllib.request.urlopen(url=request, timeout=1)
+        else:
+            urllib.request.urlopen(request, timeout=1)
+    except Exception:
+        pass                         # the code under test hid it
+    assert no_network.revokes == [url]
+    with pytest.raises(AssertionError, match="revoke"):
+        no_network.check()
+    no_network.revokes.clear()       # seen here; the fixture's own check would fail this test
+
+
 def test_a_revoke_through_requests_is_recorded_and_never_sent():
     with network_guard() as guard:
         with pytest.raises(NetworkBlocked):

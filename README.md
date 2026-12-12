@@ -19,6 +19,11 @@ releases.
   carries, written by `tools/vendor.py manifest`.
 - `tools/vendor.py`: writes the manifest, copies a release into a plugin, and
   checks a plugin's copy.
+- `tests/golden/v4-0.1.0/`: data directories exactly as version 0.1.0 wrote
+  them. `tests/test_signin_contract.py` reads them with every later version,
+  so a sign-in stored by 0.1.0 stays a sign-in. The set was written once by
+  `tools/make_golden.py` and is never edited or written again; a change of
+  the on-disk format is a decision, and gets a new directory beside it.
 
 ## How a plugin takes a release
 
