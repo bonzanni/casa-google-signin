@@ -213,6 +213,24 @@ def test_held_returns_none_when_absent(tmp_path, monkeypatch):
     assert make_cb(spool, root).held(H1) is None
 
 
+def test_held_never_returns_another_flows_journal(tmp_path, monkeypatch):
+    """A journal is bound to its state hash: another flow's code is never
+    handed back, whether or not this flow has a journal of its own."""
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    write_index(spool, root, good_payload())
+    install_stub_protocol(monkeypatch, tmp_path, [])
+    results = spool / "gmail" / "results"
+    results.mkdir(parents=True)
+    (results / f".collect-{H1}-abc").write_text(json.dumps({"query": [["code", "c1"]]}))
+    cb = make_cb(spool, root)
+
+    assert cb.held(H2) is None
+    (results / f".collect-{H2}-abc").write_text(json.dumps({"query": [["code", "c2"]]}))
+    assert cb.held(H2) == {"query": [["code", "c2"]]}
+    assert cb.held(H1) == {"query": [["code", "c1"]]}
+
+
 def test_the_unavailable_text_names_the_product(tmp_path):
     spool, root = tmp_path / "spool", tmp_path / "plugin"
     root.mkdir()
