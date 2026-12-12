@@ -903,6 +903,22 @@ def test_settle_moves_a_process_serving_another_grant_with_the_same_mint_time(wo
     assert service.in_service and service.auth.active_refresh_token == "rt-new"
 
 
+def test_settle_moves_a_process_serving_the_same_grant_with_other_scopes(world):
+    """In service on this record means with its scopes too: the same
+    refresh token can be stored again under the same mint time with more
+    granted, and a process left on the fewer would refuse what the record
+    allows."""
+    service = serving(world, "rt-A", scopes=SCOPES[:-1], generation=1800000500.0)
+    now = world.active("rt-A", generation=1800000500.0)
+    assert now.scopes == SCOPES and service.auth.active_scopes == SCOPES[:-1]
+    activations = count_activations(service.auth)
+    assert service.settle(now, live=True) == Settled(Settle.OK, now)
+    assert activations == ["rt-A"] and service.in_service
+    assert service.auth.active_scopes == SCOPES
+    _access, granted = service.auth.google_grant()
+    assert granted == SCOPES
+
+
 def test_settle_answers_busy_after_waiting_for_the_lock(world, monkeypatch):
     world.active("rt-A")
     service = world.service()

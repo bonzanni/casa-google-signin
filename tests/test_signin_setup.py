@@ -723,6 +723,44 @@ def test_setup_mints_no_permissions_link_after_the_permissions_were_granted(worl
     assert service.auth.active_scopes == SCOPES and world.call(service.auth) == "rt-A"
 
 
+SAME_INSTANT = 1800000500.0
+
+
+@pytest.mark.parametrize("meanwhile", ["while-google-is-asked", "before-the-link"])
+def test_setup_says_connected_only_with_every_permission_in_service_here(world, meanwhile):
+    """Two sign-ins of one session can carry the same mint time and the
+    same refresh token and differ only in what was granted. This process
+    serves the first, which lacks a permission. While its setup decides,
+    another process completes the second, ordered after the first, with
+    every permission. Setup starts over on that record, and "connected" is
+    true of it only once this process serves it: the next call needs the
+    permission."""
+    service = serving(world, "rt-same", scopes=SCOPES[:-1], generation=SAME_INSTANT,
+                      flow="0" * 64)
+    other = world.restart()
+    later = world.attempt("rt-same", minted_ts=SAME_INSTANT)      # granted in full, not collected yet
+
+    def the_other_process_completes_it():
+        assert world.collect(other)["promoted"]
+    if meanwhile == "while-google-is-asked":
+        block = world.interleave("refresh", the_other_process_completes_it, after=True)
+    else:
+        # This process's settle, and then the lock before the link.
+        block = Meanwhile(world).at_lock(2, the_other_process_completes_it)
+    with block:
+        result = service.setup()
+
+    stored = world.raw("active")
+    assert (stored["refresh_token"], stored["generation"], stored["flow"]) == (
+        "rt-same", SAME_INSTANT, later)
+    assert tuple(stored["scopes"]) == SCOPES
+    assert result == already_connected() and nothing_made(world)
+    assert service.in_service and service.auth.active_scopes == SCOPES
+    service.require()
+    _access, granted = service.auth.google_grant()
+    assert granted == SCOPES
+
+
 @pytest.mark.parametrize("key", ["flow", "generation", "committed_ts"])
 def test_setup_compares_the_whole_record_before_it_makes_a_link(world, key):
     """Any stored key that differs makes it another record, and the decision
