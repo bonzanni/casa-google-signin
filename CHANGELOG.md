@@ -56,8 +56,56 @@
   client), `FakeCasa` (the real callback client over a temporary spool, and
   a broker stand-in), the `signin_world` and `make_signin_world` fixtures,
   and `every_sign_in_path`, one run through each way a sign-in can go.
+- `service`: `Service`, the sign-in decisions a tool makes. `check()` runs
+  before every call that needs the sign-in: a process in service compares
+  the stored sign-in epoch with the one it was activated in, fails the call
+  when the epoch cannot be read, leaves service when the stored sign-in is
+  gone or another session's, and moves in place, under the lock, to a
+  replacement its own session made. `require()` is the gate before a
+  product tool and names another session's sign-in before any other reason.
+  `probe()` asks Google once without the lock and never about another
+  session's record; `settle()` answers, under the lock and comparing the
+  whole record, whether a record read earlier is still the stored one.
+- `Service.setup()`: the setup tool's answer. It decides from the stored
+  sign-in without the lock and asks Google once without it. A link is made
+  only under the lock, after the stored sign-in and the stage were read
+  there again; if any stored key changed, the decision starts over from what
+  was read, twice at most, and a finished sign-in found waiting there is
+  answered as waiting, with no link. The link is handed to Casa after the
+  lock is released. Another session's sign-in is named before anything else
+  and never asked about. The statuses are `already_connected`,
+  `permissions_update_needed`, `reauthorization_needed`, `retry_later`,
+  `configuration_error`, `unavailable` and `link_not_handed_over`; the
+  answer never holds the link's URL.
+- `SignIn`, the one object a plugin's server holds: `startup()` (the data
+  directory and the settings, nothing else), `require()`, `setup()`,
+  `collect()`, `erase()` and `google_mcp()`, with the `on_activate` and
+  `on_leave` hooks. The package names it together with the configuration
+  classes and the errors a plugin catches.
+- An `on_leave` hook that raises is logged by the exception's type alone (its
+  text may hold anything the plugin put there) and stops nothing: the call
+  that left service goes on to recover, and a full erase deletes and reports,
+  also when the line cannot be written.
+- `casa_google_signin.testing`: `world.interleave(point, run)` runs another
+  session's whole operation when the code under test reaches a named point
+  (a store read, the lock attempt, a write, a call to Google or Casa), and
+  `world.suspended(operation, at=point)` holds an operation there with
+  everything it holds; no thread sleeps. A block counts only what the
+  operation it is opened around does, never what the other session does at
+  the point, and fails unless the other operation ran, also when an exception
+  leaves it first (chained to that exception). A block is entered once.
+  `world.service()` and `world.call()` are a session's `Service` and one
+  product call through it.
+- `casa_google_signin.testing`: every session of the world is a `SignIn`
+  (`world.signin()`), `make_signin_world` takes a plugin's `on_activate` and
+  `on_leave` for the session its server holds (another session runs only
+  the hooks it was started with), a link handed to Casa reaches the
+  stand-in broker and is a point `world.interleave` names (`"deposit"`),
+  and `every_sign_in_path` goes through the setup tool in each of its
+  answers.
 - The format is a contract from this version on: `tests/golden/v4-0.1.0/`
   holds data directories as 0.1.0's writers left them
-  (`tools/make_golden.py`, run once), and `tests/test_signin_contract.py`
+  (`tools/make_golden.py`, run before the release; the set is fixed from
+  0.1.0 on), and `tests/test_signin_contract.py`
   reads them, lists every shape of every key the writers can produce, and
   holds the writers to exactly those.

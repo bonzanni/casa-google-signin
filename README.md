@@ -2,12 +2,127 @@
 
 The Google sign-in code shared by Casa's Google plugins (Gmail, Google Calendar
 and Google Drive). It holds the OAuth flow through Casa's authorization
-callback, the on-disk sign-in store, the erase, and the per-call check that
-decides whether a stored sign-in may serve a tool call.
+callback, the on-disk sign-in store, the setup tool's decision, the erase, and
+the per-call check that decides whether a stored sign-in may serve a tool
+call.
 
 It is not installed from a package index. Each plugin carries a copy of one
 tagged release, so a plugin's behaviour changes only when that plugin
 releases.
+
+## What a plugin uses
+
+A plugin's server builds one `SignIn` from its configuration and uses nothing
+else of the library at run time.
+
+```python
+from casa_google_signin import McpConfig, PluginConfig, SignIn, ToolNames
+
+CONFIG = PluginConfig(
+    product="Example",              # the noun in every sentence
+    slug="example",                 # names the plugin's links at Casa
+    env_prefix="EXAMPLE",           # EXAMPLE_CLIENT_ID, EXAMPLE_CLIENT_SECRET, EXAMPLE_USER_EMAIL
+    scopes=("openid", "https://www.googleapis.com/auth/userinfo.email", ...),
+    identity=account_of,            # credentials -> the address Google verifies for them
+    tools=ToolNames(setup="setup_example", collect="example_auth_collect",
+                    erase="erase_example", erase_data="erase_example_data"),
+    mcp=McpConfig(...),             # Google's MCP server for the product
+)
+
+signin = SignIn(CONFIG, data_dir=DATA_DIR, plugin_root=PLUGIN_ROOT,
+                on_activate=build_runtime, on_leave=drop_runtime)
+
+signin.startup()                    # once, when the server starts
+```
+
+| Call | Where the plugin makes it | What it does |
+|---|---|---|
+| `startup()` | when the server starts | Makes the data directory and reads the three settings from the environment; a missing one ends the process. It reads no sign-in file, takes no lock and asks neither Google nor Casa, so listing the tools never waits on a sign-in. |
+| `require()` | first line of every product tool | Returns when the call can be served. Otherwise raises `NotConnected` with the sentence for the agent: what is wrong and which tool to run. |
+| `setup()` | the setup tool | Answers with a sign-in link handed to Casa, or with why none is needed or can be made now. |
+| `collect()` | the collect tool | Connects a sign-in the user completed. Answers `status`, `messages` and `promoted`. |
+| `erase(keep_sign_in=...)` | the two erase tools | Deletes the plugin's data; with `keep_sign_in=False` also ends the sign-in. `before_delete` is the plugin's own last step before anything is deleted. Answers `erasure` (`complete` or `incomplete`) and `report`. |
+| `google_mcp()` | inside `on_activate` | The client for Google's MCP server. It asks for the grant in service at each call. |
+
+`on_activate` runs each time a sign-in comes into service, with the grant in
+place: the plugin builds there what it derives from the grant. If it raises,
+the process is not in service and nothing is reported as connected. It must
+not call Google. `on_leave` runs each time the process stops serving, because
+the sign-in was erased, replaced by another session's, or is gone: the plugin
+drops there what it built. If it raises, the exception's type is logged (never
+its text) and the call or the erase that left service goes on.
+
+Several servers of one plugin share a data directory, one per Casa session.
+Each serves only a sign-in made by a session with its own address and OAuth
+client, and each checks at every call that the sign-in it serves is still the
+stored one. No path calls Google's revoke endpoint: the plugins share one
+Google Cloud project, and a revoke there ends every plugin's sign-in.
+
+### What `setup()` answers
+
+`auth_url` is always present: Casa's reference to the link when one was
+handed over, otherwise `None`. It is never the URL itself. `instructions` is
+the sentence for the agent. A link that was made also carries `redirect_uri`.
+
+| `status` | Meaning | Link |
+|---|---|---|
+| (absent) | Nothing is stored. | yes |
+| `already_connected` | The stored sign-in works and has every permission. `account` names it. | no |
+| `permissions_update_needed` | The sign-in lacks a permission the plugin needs, or Google refused the refresh for its scopes. `missing_permissions` lists what the recorded grant lacks. | yes |
+| `reauthorization_needed` | Google says the sign-in is dead, or the stored sign-in belongs to another session. | yes |
+| `retry_later` | Nothing can be decided now: another process holds the sign-in lock, the check of the stored sign-in failed, a finished sign-in is waiting to be collected, Google cannot be reached or gave an answer that settles nothing, or the stored sign-in kept changing. | no |
+| `configuration_error` | Google refused the OAuth client or the request, not the sign-in. A new sign-in would fail the same way. | no |
+| `unavailable` | Casa's callback route is closed, or the working sign-in could not be brought into service. | no |
+| `link_not_handed_over` | A link was made and Casa did not take it. | made, not delivered |
+
+Setup makes a link only under the sign-in lock, after reading the stored
+sign-in there once more, so it never makes one over a sign-in another process
+completed while it decided. The link is handed to Casa after the lock is
+released.
+
+### Configuration
+
+- `PluginConfig`: the product, its scopes, how to learn whose grant it is, the
+  names of the four sign-in tools, and Google's MCP server. Every sentence the
+  library says comes from `PluginConfig.texts`, built for the product by
+  default.
+- `EraseConfig` (`PluginConfig.erase`): what a plugin adds to an erase: file
+  names to keep, a lock to hold around it, a sentence for the report.
+- The settings are read from the environment at `startup()`:
+  `<PREFIX>_CLIENT_ID`, `<PREFIX>_CLIENT_SECRET` and `<PREFIX>_USER_EMAIL`.
+
+### Testing a plugin
+
+`casa_google_signin.testing` is test support and is never imported by a
+running server. A plugin's `conftest.py` takes the fixtures and builds the
+world for its own configuration:
+
+```python
+from casa_google_signin.testing.fixtures import *  # noqa: F401,F403
+
+@pytest.fixture
+def world(make_signin_world):
+    return make_signin_world(CONFIG, on_activate=..., on_leave=...)
+```
+
+- `no_network` runs under every test: no connection leaves the machine, and a
+  request to a revoke endpoint fails the test.
+- The world is the real sign-in code on a temporary data directory, with
+  stand-ins for Google's account side (`world.google`) and for Casa
+  (`world.casa`). Every session is a `SignIn`: `world.signin()` is what the
+  plugin's server holds, `world.restart()` and `world.configure(address)`
+  start another session on the same directory.
+- The hooks given to `make_signin_world` run for that first session only,
+  the one the server holds. Another session is another process and runs
+  none of them. A test that restarts the server passes them again:
+  `world.restart(on_activate=..., on_leave=...)`.
+- `world.interleave(point, run)` runs another session's whole operation when
+  the code under test reaches a named point (a store read, the lock attempt,
+  a write, a call to Google or Casa), so the order of two processes' steps is
+  stated by the test. No thread sleeps.
+- `every_sign_in_path(world)` (`casa_google_signin.testing.scenario`) is one
+  run through each way a sign-in can go, the setup tool's answers included,
+  for a check that must hold on all of them.
 
 ## Layout
 
@@ -21,9 +136,10 @@ releases.
   checks a plugin's copy.
 - `tests/golden/v4-0.1.0/`: data directories exactly as version 0.1.0 wrote
   them. `tests/test_signin_contract.py` reads them with every later version,
-  so a sign-in stored by 0.1.0 stays a sign-in. The set was written once by
-  `tools/make_golden.py` and is never edited or written again; a change of
-  the on-disk format is a decision, and gets a new directory beside it.
+  so a sign-in stored by 0.1.0 stays a sign-in. The set was written by
+  `tools/make_golden.py` before any release and is fixed from 0.1.0 on: it is
+  never edited or written again. A change of the on-disk format is a
+  decision, and gets a new directory beside it.
 
 ## How a plugin takes a release
 
