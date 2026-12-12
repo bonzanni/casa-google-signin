@@ -74,6 +74,3 @@ class AccessToken:
         # Pickle, copy and deepcopy all come through here, and so does the
         # pickling of a bound method of the object.
         raise TypeError("an AccessToken is not pickled or copied")
-
-    def __reduce__(self):
-        raise TypeError("an AccessToken is not pickled or copied")
