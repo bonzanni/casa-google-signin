@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.2.0
+
+Nothing on disk changes: a data directory written by 0.1.0 is read as it is,
+and `tests/golden/` is untouched.
+
+What changes for a plugin that takes this release without changing its own
+code (Google Calendar, Gmail):
+
+- A writing tool (one of `McpConfig.maybe_done_tools`) whose last answer is
+  a 2xx that settles nothing raises `GoogleWriteUnconfirmed`, where 0.1.0
+  raised `GoogleToolError` ("refused (HTTP 200)"): a `result` that is no
+  object, a result with an unknown `resultType`, an internal or
+  server-defined JSON-RPC error. None of them says whether Google made the
+  change. A 2xx that says the request was not run stays a refusal: an
+  input-required result, and the JSON-RPC errors parse error, invalid
+  request, method not found, invalid params, header mismatch, missing
+  required client capability and unsupported protocol version. A reading
+  tool is answered as before.
+- A call is judged by its last `tools/call` answer also when an earlier one
+  was a confirmation prompt the client's response record could not read and
+  the SDK answered. 0.1.0 reported such a call as unconfirmed whatever came
+  next; now a 401 that follows is refreshed and retried once, a 429 is
+  `GoogleQuotaExceeded`, a 5xx or no answer is `GoogleUnavailable` with the
+  sentence saying what to check, and a refusal is a refusal.
+- An event stream whose lines end in a bare carriage return is read, as the
+  SDK reads it. 0.1.0's response record took such an answer for unreadable.
+- No library error carries another exception. Every place that turns a
+  failure of google-auth, of a transport, of the plugin's `identity` or of
+  the file system into a library error raises it `from None`: `__cause__` is
+  `None` and the context is suppressed. google-auth's refresh error can hold
+  the token endpoint's whole answer, tokens included, and a rendered
+  traceback printed it. Code that read `__cause__` of `RefreshRetryable`,
+  `RefreshTerminal`, `RefreshConfigError`, `RefreshScopeError`, the three
+  `Exchange*` errors, `SignInUnreadable`, `GoogleSignInNeeded` or
+  `GoogleUnavailable` finds `None`.
+- Three texts name what the cause used to hold. A usable answer of the token
+  endpoint that google-auth refused to take ends "could not be taken as a
+  refreshed grant (RefreshError)", naming the type of google-auth's error;
+  a failure of `PluginConfig.identity`, or of userinfo, that has no text is
+  named by its type instead of an empty text. Every other text of a refresh
+  or an exchange is as it was.
+- The MCP client's error texts never carry the bearer of the call. Where
+  Google or the SDK quoted the access token the call was made with, the
+  exact value is replaced by `<Google access token>`: in the text of a
+  tool's error result, in what the SDK raised (the "did not answer" sentence
+  and the detail of a refusal) and in each of `ConfirmationRequired.choices`.
+  A result is returned as Google gave it.
+
+New, for a plugin that asks for it (Google Drive):
+
+- `SignIn.access_token(refresh=False)`, the eighth call: the access token of
+  the grant in service, for a transfer the plugin sends itself. It runs the
+  check `require()` runs, then takes the token as a call to Google's MCP
+  server does. It returns an `AccessToken`, which the package names: the
+  value comes out through `reveal()`; `str`, `repr` and `format` give
+  `AccessToken.PLACEHOLDER`; pickling and copying raise `TypeError`;
+  `scrub(text)` replaces the value in a `str` or `bytes`. The README says
+  what the caller owes it. No accessor is added for the refresh token or the
+  client secret.
+- `McpConfig.unanswered_write_is_unconfirmed` (default `False`): with `True`,
+  a writing tool whose call got no answer, or a 5xx, raises
+  `GoogleWriteUnconfirmed` instead of `GoogleUnavailable`, unless the
+  request never left this machine (httpx2's connect error, connect timeout
+  or pool timeout for that request).
+- `McpConfig.confirm_modes` (default both modes): the `confirm` modes
+  `GoogleMcp.call` accepts beside `"none"`. A mode left out is a
+  `ValueError` raised before the grant is asked for a token and before
+  anything is sent.
+- `casa_google_signin.testing`: `LeakGuard`, `world.leak_guard` and the
+  `leak_guard` fixture. The guard knows every token the world's Google
+  issued and fails a test when one is in a log record that reaches the root
+  logger, in the output pytest captured, or in what the test hands to
+  `check`. `FakeGoogleAccounts` takes the guard it registers with
+  (`leak_guard=`). The library's own tests run under it; a plugin opts in
+  with one autouse fixture. `from casa_google_signin.testing.fixtures import
+  *` now also brings one pytest hook (`pytest_runtest_makereport`), which
+  does nothing for a test that does not use the fixture.
+- The README says what the library's texts promise and what they do not,
+  and lists the eight calls; a test holds that list and the list of
+  supported imports (which gains `AccessToken`) to the code.
+
 ## 0.1.0
 
 - The vendoring tool (`tools/vendor.py`), the manifest and the plugin-side

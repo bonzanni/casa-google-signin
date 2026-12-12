@@ -917,6 +917,36 @@ def test_a_server_that_imports_the_package_loads_no_test_support(signin_home):
     assert out.stdout.strip() == "[]"
 
 
+# The calls of `SignIn`, in the order the README's table lists them.
+FACADE_CALLS = ("startup", "serving", "require", "setup", "collect", "erase", "google_mcp",
+                "access_token")
+CALLS_HEADING = "| Call | Where the plugin makes it | What it does |"
+
+
+def readme_calls(readme: str) -> list[str]:
+    """The calls named in the first column of the README's table of calls,
+    in its order, up to the end of the table."""
+    table = readme.split(CALLS_HEADING, 1)[1].split("\n\n", 1)[0]
+    return [match.group(1) for match in re.finditer(r"^\| `(\w+)\(", table, re.MULTILINE)]
+
+
+def test_the_facade_has_eight_calls_and_the_readme_lists_exactly_those(signin_home):
+    """Every public method of `SignIn` is one of them, and nothing else is
+    public on it but the three read-only facts."""
+    public = {name: member for name, member in vars(SignIn).items() if not name.startswith("_")}
+    calls = {name for name, member in public.items() if callable(member)}
+    assert calls == set(FACADE_CALLS) and len(FACADE_CALLS) == 8
+    assert {name for name in public if name not in calls} == {"account", "data_dir", "plugin_root"}
+    assert "behind eight calls" in SignIn.__doc__
+    for name in FACADE_CALLS:
+        assert f"signin.{name}(" in casa_google_signin.__doc__, name
+    if signin_home.in_plugin:
+        return                      # the README stays in the library's repository
+    readme = (signin_home.package.parent.parent / "README.md").read_text(encoding="utf-8")
+    assert readme_calls(readme) == list(FACADE_CALLS)
+    assert "eight calls" in readme
+
+
 # What a server may import besides `SignIn`, with the README's list beside it.
 SUPPORTED_IMPORTS = {
     "casa_google_signin.casa_broker.deposit_file",
@@ -925,6 +955,7 @@ SUPPORTED_IMPORTS = {
     "casa_google_signin.casa_broker.serving",
     "casa_google_signin.durable.durable_write",
     "casa_google_signin.userinfo.account_email",
+    "casa_google_signin.AccessToken",
     "signin.auth.credentials",
 }
 SUPPORTED_HEADING = "### What a server may import besides `SignIn`"
@@ -941,9 +972,10 @@ def test_what_a_server_may_import_besides_the_facade_is_these_names_and_the_read
         world, signin_home):
     """A server needs a few things that are not calls of `SignIn`: handing
     Casa a file of its own, writing its own files the way the sign-in's are
-    written, the identity function, and the grant's credentials inside
-    `on_activate` for a Google client library run in process. Exactly these
-    exist, and the README lists exactly these."""
+    written, the identity function, the type of the access token it is
+    handed, and the grant's credentials inside `on_activate` for a Google
+    client library run in process. Exactly these exist, and the README
+    lists exactly these."""
     import importlib
 
     from casa_google_signin.auth import GoogleAuth
