@@ -108,6 +108,38 @@ def test_the_hooks_and_the_spool_are_optional_and_everything_else_is_named(world
         SignIn(EXAMPLE_CONFIG, str(world.dir), str(world.casa.plugin_root))
 
 
+def test_what_it_was_built_with_is_read_back_and_cannot_be_set(world, monkeypatch):
+    """The data directory and the plugin's root as the server gave them,
+    and the configured address as the library compares it: stripped and
+    lower-cased, and None until `startup()` read it."""
+    signin = build(world)
+    assert signin.data_dir == str(world.dir) and signin.plugin_root == str(world.casa.plugin_root)
+    assert signin.account is None
+
+    monkeypatch.setenv("EXAMPLE_USER_EMAIL", "  Operator@Example.COM ")
+    signin.startup()
+    assert signin.account == OP == signin.auth.owner.address
+    for name in ("account", "data_dir", "plugin_root"):
+        with pytest.raises(AttributeError):
+            setattr(signin, name, "b@example.com")
+    assert signin.account == OP
+
+
+def test_no_read_only_fact_on_it_holds_a_secret(world):
+    """In service, with a grant: the facts it offers by name are three,
+    and none of them is a token, the client secret or the credentials."""
+    world.active("rt-A")
+    signin = started(world)
+    signin.require()
+    properties = {name for name, value in vars(SignIn).items()
+                  if isinstance(value, property) and not name.startswith("_")}
+    assert properties == {"account", "data_dir", "plugin_root"}
+    secrets_held = {"rt-A", world.SECRET, signin.auth.credentials.token}
+    for name in properties:
+        value = getattr(signin, name)
+        assert isinstance(value, str) and not any(secret in value for secret in secrets_held)
+
+
 def test_its_callback_client_is_the_plugins_own(world):
     """Built from the plugin's root and product: it finds the route Casa
     opened for that plugin, and a link it makes is listed there."""

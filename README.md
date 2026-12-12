@@ -49,6 +49,18 @@ async def call(ctx: Context, **kwargs):   # the server's wrapper around every to
 | `erase(keep_sign_in=...)` | the two erase tools | Deletes the plugin's data; with `keep_sign_in=False` also ends the sign-in. `before_delete` is the plugin's own last step before anything is deleted. Answers `erasure` (`complete` or `incomplete`) and `report`. |
 | `google_mcp()` | inside `on_activate` | The client for Google's MCP server. It asks for the grant in service at each call. |
 
+Three read-only properties say what the object was built with:
+
+| Property | What it is |
+|---|---|
+| `account` | The configured address (`<PREFIX>_USER_EMAIL`) as the library compares it with every stored sign-in: stripped and lower-cased. `None` until `startup()` has read the settings. |
+| `data_dir` | The data directory, as the server gave it. |
+| `plugin_root` | The plugin's own directory, as the server gave it. Casa lists the plugin's callback route under it. |
+
+None of them is a token, the client secret or the credentials, and the
+object offers no property that is. `config` is the `PluginConfig` it was
+built from.
+
 `on_activate` runs each time a sign-in comes into service, with the grant in
 place: the plugin builds there what it derives from the grant. If it raises,
 the process is not in service and nothing is reported as connected. It must

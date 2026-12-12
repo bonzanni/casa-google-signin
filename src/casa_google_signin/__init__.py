@@ -58,6 +58,10 @@ class SignIn:
     drops there what it built. If it raises, the exception's type is logged
     (never its text) and the call or the erase that left service goes on.
 
+    Three read-only facts go with them: `account` (the configured address,
+    as the library compares it), `data_dir` and `plugin_root`. None of them
+    is a token, the client secret or the credentials.
+
     Building the object reads and creates nothing, so a server can build it
     when its module is imported.
     """
@@ -68,6 +72,7 @@ class SignIn:
                  spool_root: str | None = None):
         self.config = config
         self._data_dir = data_dir
+        self._plugin_root = plugin_root
         self.auth = GoogleAuth(config, data_dir)
         self.auth.on_activate = on_activate
         self.store: TokenStore = self.auth.store
@@ -76,6 +81,28 @@ class SignIn:
         # keeps the callback spool; None is Casa's own place.
         self.cb = CasaCallback(plugin_root, product=config.product, spool_root=spool_root)
         self.service = Service(self.auth, self.cb, on_leave=on_leave)
+
+    # ── Read-only facts ──────────────────────────────────────────────────────
+
+    @property
+    def account(self) -> str | None:
+        """The configured address, stripped and lower-cased: the address
+        every stored sign-in is compared with. None until `startup()` has
+        read the settings."""
+        return self.auth.subject_email
+
+    @property
+    def data_dir(self) -> str:
+        """The plugin's data directory, as the server gave it."""
+        return self._data_dir
+
+    @property
+    def plugin_root(self) -> str:
+        """The plugin's own directory, as the server gave it: Casa lists
+        the plugin's callback route under it."""
+        return self._plugin_root
+
+    # ── The calls ────────────────────────────────────────────────────────────
 
     def startup(self) -> None:
         """Run once when the server starts: make the data directory and

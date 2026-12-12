@@ -84,6 +84,9 @@
   classes and the errors a plugin catches.
 - `SignIn.serving(ctx)`, the seventh call: a server's tool wrapper enters it
   around every call, so a link handed to Casa names the call being served.
+- `SignIn.account`, `SignIn.data_dir` and `SignIn.plugin_root`: what the
+  object was built with, read-only; `account` is the configured address as
+  the library compares it.
 - An `on_leave` hook that raises is logged by the exception's type alone (its
   text may hold anything the plugin put there) and stops nothing: the call
   that left service goes on to recover, and a full erase deletes and reports,
