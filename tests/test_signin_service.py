@@ -250,6 +250,35 @@ def test_a_running_session_never_adopts_another_sessions_sign_in(world, differs,
     assert world.leaves == [service.auth] and lock_is_free(world)
 
 
+def test_a_sign_in_removed_by_a_process_still_under_the_lock_serves_no_call(world, monkeypatch):
+    """This process serves a sign-in. Its session completes another, Google
+    calls that one dead, and the process that heard so has removed it and
+    still holds the lock. That nothing is stored is asked before the lock
+    is tried, because a busy lock lets the grant in service serve the call:
+    here it would be the grant the removed sign-in had replaced."""
+    service = serving(world)
+    world.active("rt-new")
+    world.google.kill("rt-new")
+    other = world.restart()
+    monkeypatch.setattr(service_module, "RECOVERY_WAIT_S", 0.05)
+    before = asked(world)
+
+    removal = world.suspended(lambda: world.recover(other), at="unlink", after=True).start()
+    assert ACTIVE_NAME not in world.files() and not lock_is_free(world)
+    with pytest.raises(NotConnected) as refused:
+        world.call(service.auth)
+    assert str(refused.value) == T.require_busy           # its recovery found the lock held
+    assert not service.in_service and world.leaves == [service.auth]
+    assert not removal.finished and removal.finish() == "none"
+
+    # Google heard of the removed sign-in once, from the process that
+    # removed it, and of the one this process was serving not at all.
+    assert refreshed(world, before) == ["rt-new"] and lock_is_free(world)
+    with pytest.raises(NotConnected) as refused:
+        world.call(service.auth)
+    assert str(refused.value) == T.require_not_connected
+
+
 # ── Step 4a: the lock is tried once ──────────────────────────────────────────
 
 def test_a_busy_lock_leaves_the_old_grant_serving_this_call(world, monkeypatch):
