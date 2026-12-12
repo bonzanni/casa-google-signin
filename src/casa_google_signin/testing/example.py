@@ -7,6 +7,15 @@ from __future__ import annotations
 
 from ..config import McpConfig, PluginConfig, ToolNames
 
+
+def _identity(credentials) -> str:
+    """Whose grant: the address Google's OpenID userinfo verifies for it. The
+    module is looked up when the call is made, as a plugin whose identity is
+    its own client does."""
+    from .. import userinfo
+    return userinfo.account_email(credentials)
+
+
 EXAMPLE_TOOLS = ToolNames(
     setup="setup_example",
     collect="example_auth_collect",
@@ -25,12 +34,14 @@ EXAMPLE_MCP = McpConfig(
 
 EXAMPLE_CONFIG = PluginConfig(
     product="Example",
+    slug="example",
     env_prefix="EXAMPLE",
     scopes=(
         "openid",
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/example",
     ),
+    identity=_identity,
     tools=EXAMPLE_TOOLS,
     mcp=EXAMPLE_MCP,
 )
