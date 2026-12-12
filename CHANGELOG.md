@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 - The vendoring tool (`tools/vendor.py`), the manifest and the plugin-side
   test that checks a vendored copy.
