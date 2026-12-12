@@ -48,6 +48,47 @@ def test_any_other_urlopen_is_refused_and_recorded():
         guard.check()
 
 
+_LOCAL_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal"
+
+
+def test_a_server_on_this_machine_is_reachable_through_every_client():
+    """One rule: a destination on this machine is allowed, whatever the client."""
+    with _loopback_proxy(_LOCAL_OK) as (url, seen):
+        with network_guard() as guard:
+            with urllib.request.urlopen(f"{url}/urlopen", timeout=5) as answer:
+                assert answer.read() == b"local"
+            assert requests.get(f"{url}/requests", timeout=5).text == "local"
+            conn = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=5)
+            conn.request("GET", "/http-client")
+            assert conn.getresponse().read() == b"local"
+            conn.close()
+        guard.check()
+    assert seen == ["GET /urlopen HTTP/1.1", "GET /requests HTTP/1.1", "GET /http-client HTTP/1.1"]
+
+
+def test_a_revoke_on_this_machine_through_urlopen_is_recorded_and_never_sent():
+    with _loopback_proxy(_LOCAL_OK) as (url, seen):
+        with network_guard() as guard:
+            with urllib.request.urlopen(urllib.request.Request(f"{url}/revoke", data=b"t=x")) as answer:
+                assert answer.status == 200
+    assert seen == []
+    assert guard.revokes == [f"{url}/revoke"]
+
+
+def test_a_redirect_from_this_machine_to_another_host_is_refused():
+    redirect = (b"HTTP/1.1 302 Found\r\nLocation: https://www.googleapis.com/oauth2/v3/userinfo\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    with _loopback_proxy(redirect) as (url, seen):
+        with network_guard() as guard:
+            with pytest.raises(OSError):
+                urllib.request.urlopen(f"{url}/start", timeout=5)
+            with pytest.raises(NetworkBlocked):
+                requests.get(f"{url}/start", timeout=5)
+    assert seen == ["GET /start HTTP/1.1", "GET /start HTTP/1.1"]
+    assert guard.attempts == ["www.googleapis.com",
+                              "https://www.googleapis.com/oauth2/v3/userinfo"]
+
+
 def test_a_refusal_swallowed_by_the_code_still_fails_the_check():
     with network_guard() as guard:
         try:
@@ -85,9 +126,11 @@ def test_a_request_to_another_host_through_requests_is_refused():
 
 
 @contextmanager
-def _loopback_proxy():
-    """An HTTP proxy on this machine: records each request line it receives
-    and answers 403, so nothing is ever forwarded."""
+def _loopback_proxy(answer=b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
+                           b"Connection: close\r\n\r\n"):
+    """An HTTP server on this machine: records each request line it receives
+    and gives every one the same `answer`. As a proxy (the default answer,
+    403) it never forwards anything."""
     listener = socket.create_server(("127.0.0.1", 0))
     stop, wake = socket.socketpair()
     seen = []
@@ -106,8 +149,7 @@ def _loopback_proxy():
                         break
                     data += chunk
                 seen.append(data.split(b"\r\n", 1)[0].decode())
-                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
-                             b"Connection: close\r\n\r\n")
+                conn.sendall(answer)
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -260,8 +302,8 @@ def test_everything_is_restored_when_the_guard_ends():
 # The fixture as a plugin gets it: a conftest that star-imports the fixtures
 # and a test that never names `no_network`. It runs as its own pytest in a
 # subprocess, so its teardown failure is observed here rather than failing
-# this run. The URLs are on this machine: were the fixture ever off, nothing
-# would leave it.
+# this run. The URLs are on a documentation-only address (RFC 5737) that is
+# never routed: were the fixture ever off, nothing would reach anything.
 _INNER_CONFTEST = "from casa_google_signin.testing.fixtures import *  # noqa: F401,F403\n"
 _INNER_TEST = """\
 import urllib.request
@@ -288,8 +330,8 @@ def _run_inner(signin_home, tmp_path, url):
 
 
 @pytest.mark.parametrize("url, words", [
-    ("http://127.0.0.1:9/revoke", "revoke"),
-    ("http://127.0.0.1:9/token", "network"),
+    ("http://192.0.2.1:9/revoke", "revoke"),
+    ("http://192.0.2.1:9/token", "network"),
 ])
 def test_the_fixture_is_autouse_and_fails_a_test_that_swallowed_the_refusal(
         signin_home, tmp_path, url, words):

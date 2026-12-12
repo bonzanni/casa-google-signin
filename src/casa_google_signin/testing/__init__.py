@@ -2,12 +2,16 @@
 
 Never imported at run time: a plugin's server imports nothing from here.
 
-`network_guard` keeps a test off the network. Google's token revoke endpoint
-gets special treatment because a revoke is the one call that does harm beyond
-the test: it ends every sign-in of the Google Cloud project the plugins share,
-so no code path may ever make it. A revoke is recorded wherever it is seen,
-and the guard's `check()` fails on any revoke or any other attempt to leave
-this machine, also when the code under test swallowed the error.
+`network_guard` keeps a test off the network, by one rule for every client
+(urlopen, requests, http.client, raw sockets): a destination on this machine
+(loopback, or a Unix socket) is allowed, any other is recorded and refused.
+
+Google's token revoke endpoint gets special treatment because a revoke is the
+one call that does harm beyond the test: it ends every sign-in of the Google
+Cloud project the plugins share, so no code path may ever make it. A revoke
+is recorded and never sent, wherever it points, and the guard's `check()`
+fails on any revoke or any other attempt to leave this machine, also when the
+code under test swallowed the error.
 """
 from __future__ import annotations
 
@@ -29,6 +33,12 @@ PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy
 def _proxy_names() -> list[str]:
     """The proxy variables set now, each in its own spelling."""
     return [name for name in os.environ if name.lower() in PROXY_VARIABLES]
+
+
+def _on_this_machine(url) -> bool:
+    """An http(s) URL whose host is this machine."""
+    parts = urllib.parse.urlsplit(str(url))
+    return parts.scheme in ("http", "https") and parts.hostname in LOCAL_HOSTS
 
 
 class NetworkBlocked(OSError):
@@ -74,8 +84,9 @@ class _Ok:
 def network_guard() -> Iterator[NetworkGuard]:
     """Refuse every connection that leaves this machine while the block runs.
 
-    - `urllib.request.urlopen`: a revoke is recorded and answered 200; any
-      other request is recorded and refused.
+    - `urllib.request.urlopen`: a revoke is recorded and answered 200; an
+      http(s) request to this machine goes through (a redirect elsewhere
+      meets the socket guard); any other request is recorded and refused.
     - `requests` (the transport google-auth refreshes through): a revoke is
       recorded as one, and a request for any host but this machine is
       recorded and refused, both before anything is sent, also when a proxy
@@ -118,14 +129,16 @@ def network_guard() -> Iterator[NetworkGuard]:
         if is_revoke(url):
             guard.revokes.append(url)
             return _Ok()
-        refuse(url)
+        if not _on_this_machine(url):
+            refuse(url)
+        return real_urlopen(req, *args, **kwargs)  # a redirect still meets the socket guard
 
     def send(adapter, request, *args, **kwargs):
         if is_revoke(request.url):
             refuse_revoke(request.url)
         # The destination, not the socket: through a proxy on this machine
         # (HTTPS_PROXY) the socket guard sees only the local proxy address.
-        if urllib.parse.urlsplit(request.url).hostname not in LOCAL_HOSTS:
+        if not _on_this_machine(request.url):
             refuse(request.url)
         return real_send(adapter, request, *args, **kwargs)
 
