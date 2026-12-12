@@ -48,7 +48,9 @@ def test_write_fsyncs_the_file_before_replacing_and_the_directory_after(tmp_path
 
 
 def _spy_what_is_synced(monkeypatch, path):
-    """At each fsync: the temp file's bytes, or the synced directory's identity."""
+    """At each fsync: for a file, whether the descriptor is the temp file
+    (device and inode) and then the temp file's bytes; for a directory, its
+    identity."""
     real_fsync = os.fsync
     synced = []
 
@@ -57,7 +59,10 @@ def _spy_what_is_synced(monkeypatch, path):
         if stat.S_ISDIR(st.st_mode):
             synced.append(("dir", (st.st_dev, st.st_ino)))
         else:
-            synced.append(("file", durable.tmp_path(path).read_bytes()))
+            tmp = durable.tmp_path(path)
+            is_tmp = tmp.exists() and (st.st_dev, st.st_ino) == (os.stat(tmp).st_dev,
+                                                                 os.stat(tmp).st_ino)
+            synced.append(("file", is_tmp, tmp.read_bytes() if is_tmp else None))
         return real_fsync(fd)
 
     monkeypatch.setattr(durable.os, "fsync", spy_fsync)
@@ -66,15 +71,17 @@ def _spy_what_is_synced(monkeypatch, path):
 
 def test_the_file_fsync_comes_after_the_whole_payload_and_the_dir_fsync_is_the_parent(
         tmp_path, monkeypatch):
-    """A write fsynced before its bytes, or a sync of some other directory,
-    loses the payload or the rename on a crash."""
+    """A write fsynced before its bytes, an fsync of the file being replaced,
+    or a sync of some other directory loses the payload or the rename on a
+    crash. An existing destination is in place, as on every overwrite."""
     path = tmp_path / "store" / "f.json"
     path.parent.mkdir()
+    path.write_bytes(b'{"token": "old"}')
     payload = {"token": "rt", "v": 4}
     synced = _spy_what_is_synced(monkeypatch, path)
     durable.durable_write(path, payload)
     parent = os.stat(path.parent)
-    assert synced == [("file", json.dumps(payload).encode("utf-8")),
+    assert synced == [("file", True, json.dumps(payload).encode("utf-8")),
                       ("dir", (parent.st_dev, parent.st_ino))]
 
 
