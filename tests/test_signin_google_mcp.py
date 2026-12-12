@@ -44,6 +44,7 @@ from casa_google_signin.google_mcp import (ConfirmationRequired, GoogleMcp,
                                            GoogleQuotaExceeded, GoogleSignInNeeded,
                                            GoogleToolError, GoogleUnavailable,
                                            GoogleWriteUnconfirmed)
+from casa_google_signin.testing import LeakGuard
 
 USER = "a@example.com"
 
@@ -1622,15 +1623,18 @@ def test_an_unknown_mode_is_refused_whatever_the_plugin_allows(profile, google, 
 # Google, or the SDK, can quote the access token a call was made with. Every
 # such text the client puts into an exception has that exact value replaced.
 # The grant is the test's own here: whatever hands the client its token, the
-# token of the call is the one replaced.
+# token of the call is the one replaced. The test's leak guard is told the
+# token before the call, so it also reads every log record and all captured
+# output of the call for it.
 
 BEARER = "ya29.echoed-by-google"
 PLACEHOLDER = "<Google access token>"
 
 
-def _bearing(profile, google, token=BEARER):
+def _bearing(profile, google, guard, token=BEARER):
     config = _at(profile.config, google.url)
     google.valid_tokens.add(token)
+    guard.remember(token)
     return GoogleMcp(lambda force_refresh=False: (token, config.scopes), config, timeout=5.0)
 
 
@@ -1653,7 +1657,8 @@ def _what_a_traceback_says(error) -> str:
     return "".join(said)
 
 
-def _holds_no_bearer(error, token=BEARER):
+def _holds_no_bearer(error, guard, token=BEARER):
+    guard.check(error)
     for text in (str(error), repr(error), *map(repr, error.args),
                  _what_a_traceback_says(error)):
         assert token not in text
@@ -1666,54 +1671,62 @@ def _error_result(text):
 
 
 @pytest.mark.parametrize("read_by", ["the-record", "the-sdk"])
-def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google,
+def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google, leak_guard,
                                                                    monkeypatch, read_by):
     if read_by == "the-sdk":
         monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
     google.fault("tools/call", "status", status=200,
                  body=_error_result(f"Token {BEARER} may not do this ({BEARER})"))
     with pytest.raises(GoogleToolError) as info:
-        run(_bearing(profile, google).call(profile.listing, {}))
+        run(_bearing(profile, google, leak_guard).call(profile.listing, {}))
     assert str(info.value) == f"Token {PLACEHOLDER} may not do this ({PLACEHOLDER})"
-    _holds_no_bearer(info.value)
+    _holds_no_bearer(info.value, leak_guard)
 
 
-def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, google):
+def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, google,
+                                                             leak_guard):
     google.fault("tools/call", "status", status=403,
                  body=_jsonrpc_error(f"Bearer {BEARER} lacks the permission"))
     with pytest.raises(GoogleToolError) as info:
-        run(_bearing(profile, google).call(profile.listing, {}))
+        run(_bearing(profile, google, leak_guard).call(profile.listing, {}))
     assert str(info.value) == texts.mcp_tool_refused.format(
         tool=profile.listing, status=403, detail=f"Bearer {PLACEHOLDER} lacks the permission")
-    _holds_no_bearer(info.value)
+    _holds_no_bearer(info.value, leak_guard)
 
 
 def test_what_the_sdk_says_about_an_answer_quoting_the_bearer_is_reported_without_it(
-        profile, texts, google):
-    """An answer the SDK cannot take: its error quotes what Google sent."""
+        profile, texts, google, leak_guard):
+    """An answer the SDK cannot take: its error quotes what Google sent.
+
+    The SDK also logs such an answer itself, with that error: a record the
+    client does not write and the library makes no promise about. So the
+    test's guard is told the token once the call is over, and reads the
+    client's error."""
     google.fault("tools/call", "status", status=200, body=_reply(result=BEARER))
     with pytest.raises(GoogleToolError) as info:
-        run(_bearing(profile, google).call(profile.listing, {}))
+        run(_bearing(profile, google, LeakGuard()).call(profile.listing, {}))
+    leak_guard.remember(BEARER)
     assert str(info.value).startswith(texts.mcp_tool_refused.format(
         tool=profile.listing, status=200, detail=""))
     assert PLACEHOLDER in str(info.value)
-    _holds_no_bearer(info.value)
+    _holds_no_bearer(info.value, leak_guard)
 
 
 def test_a_request_that_could_not_be_sent_is_reported_without_its_bearer(profile, texts,
-                                                                        google):
+                                                                        google, leak_guard):
     """A token no header may carry (it ends in a space): the HTTP client
     refuses the request and quotes the header."""
     token = BEARER + " "
     with pytest.raises(GoogleUnavailable) as info:
-        run(_bearing(profile, google, token).call(profile.listing, {}))
+        run(_bearing(profile, google, leak_guard, token).call(profile.listing, {}))
     prefix, _, _ = texts.mcp_no_answer.partition("{detail}")
     assert str(info.value).startswith(prefix) and PLACEHOLDER in str(info.value)
-    _holds_no_bearer(info.value, token)
+    _holds_no_bearer(info.value, leak_guard, token)
     assert google.requests == []
 
 
-def test_a_choice_quoting_the_bearer_is_offered_without_it(profile, texts, google):
+def test_a_choice_quoting_the_bearer_is_offered_without_it(profile, texts, google,
+                                                           leak_guard):
     def quoting(message):
         prompt = message["result"]["inputRequests"]["approval_choice"]["params"]
         prompt["requestedSchema"]["properties"]["approval_choice"]["enum"] = [
@@ -1721,27 +1734,30 @@ def test_a_choice_quoting_the_bearer_is_offered_without_it(profile, texts, googl
         return message
     google.fault("tools/call", "rewrite", fn=quoting)
     with pytest.raises(ConfirmationRequired) as info:
-        run(_bearing(profile, google).call(profile.write, dict(_SEND), confirm="always"))
+        run(_bearing(profile, google, leak_guard).call(profile.write, dict(_SEND), confirm="always"))
     assert info.value.choices == ["ALLOW_ONCE", f"DENY {PLACEHOLDER}"]
     assert str(info.value) == texts.confirmation
-    _holds_no_bearer(info.value)
+    _holds_no_bearer(info.value, leak_guard)
     assert google.sent == []
 
 
 def test_a_result_is_returned_as_google_gave_it(profile, google):
-    """Only the texts of errors are touched: a result is Google's answer."""
+    """Only the texts of errors are touched: a result is Google's answer.
+    (It holds the token, so the guard here is one that watches nothing.)"""
+    leak_guard = LeakGuard()
     google.fault("tools/call", "status", status=200, body=_reply(result={
         "content": [{"type": "text", "text": f"made with {BEARER}"}],
         "structuredContent": {"note": f"made with {BEARER}"}, "resultType": "complete"}))
-    assert run(_bearing(profile, google).call(profile.listing, {})) == {
+    assert run(_bearing(profile, google, leak_guard).call(profile.listing, {})) == {
         "note": f"made with {BEARER}"}
 
 
-def test_a_grant_that_hands_out_no_token_leaves_the_texts_alone(profile, texts, google):
+def test_a_grant_that_hands_out_no_token_leaves_the_texts_alone(profile, texts, google,
+                                                                leak_guard):
     """Nothing to replace: the text is not rewritten around an empty value.
     (The HTTP client refuses the header of an empty token.)"""
     with pytest.raises(GoogleUnavailable) as info:
-        run(_bearing(profile, google, "").call(profile.listing, {}))
+        run(_bearing(profile, google, leak_guard, "").call(profile.listing, {}))
     assert str(info.value) == texts.mcp_no_answer.format(
         detail="LocalProtocolError: Illegal header value b'Bearer '")
 

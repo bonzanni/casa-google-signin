@@ -758,9 +758,12 @@ def test_a_failed_refresh_carries_nothing_of_what_google_auth_raised(signin_worl
     refresh, through google-auth and over real HTTP."""
     world = signin_world
     world.active("rt-1")
+    for issued in ("at-1", "rt-new", world.SECRET):      # what the answers here hold
+        world.leak_guard.remember(issued)
     token_endpoint(answer)
     with pytest.raises((RefreshTerminal, RefreshRetryable, RefreshConfigError)) as caught:
         world.auth.probe_refresh("rt-1", SCOPES)
+    world.leak_guard.check(caught.value)
     _travels_alone(caught.value, "at-1", "rt-new", "rt-1", world.SECRET)
 
 
@@ -1018,6 +1021,9 @@ def test_an_identity_failure_carries_nothing_of_what_the_plugin_raised(signin_wo
         auth.refresh_and_verify("rt-1")
     assert str(caught.value) == "profile answered 403"
     assert made and made[0]
+    world.leak_guard.check(caught.value)                 # it knows the token just made
+    with pytest.raises(AssertionError):
+        world.leak_guard.check(made[0])
     _travels_alone(caught.value, made[0], "rt-1", world.SECRET)
 
 
