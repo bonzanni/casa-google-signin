@@ -417,7 +417,8 @@ class GoogleAuth:
         reaches the caller, naming the type of what the hook raised and
         nothing else: a sign-in whose runtime could not be built is not
         connected, and its flow must not be acked. What is not an Exception
-        (the process being stopped) goes through as it is.
+        (an interrupt, the process being stopped) leaves service the same
+        way and then goes through as it is.
         """
         active_epoch = self.store.epoch() if epoch is None else epoch
         live = credentials or self.credentials_for(cred.refresh_token, cred.scopes)
@@ -434,7 +435,10 @@ class GoogleAuth:
             except Exception as exc:
                 failed = type(exc).__name__
             except BaseException:
-                self.deactivate()
+                # An interrupt goes through unchanged, after the same leave
+                # as every failed activation: the plugin drops what its hook
+                # built, the grant's credentials included.
+                (self.leave_after_failed_activation or self.deactivate)()
                 raise
             if failed is not None:
                 # The plugin's failure, raised on as its type alone and

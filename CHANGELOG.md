@@ -116,7 +116,9 @@
   precaution, and a test holds the list and the names to each other.
 - An activation whose `on_activate` raised runs `on_leave` (through the same
   guarded path as every leave), so a plugin drops what its hook built before
-  it failed. The stored sign-in is kept, and the next call tries again.
+  it failed. The stored sign-in is kept, and the next call tries again. A
+  hook interrupted by what is not an Exception leaves the same way, and the
+  interrupt goes through unchanged.
 - `casa_google_signin.testing`: `world.interleave(point, run)` runs another
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and

@@ -657,6 +657,43 @@ def test_a_leave_hook_that_fails_after_a_failed_activation_is_logged_by_its_type
     assert HOOK_TEXT not in logged
 
 
+@pytest.mark.parametrize("leave", ["drops", "raises"])
+def test_an_activation_interrupted_in_its_hook_leaves_as_every_failed_one_does(world, capsys, leave):
+    """What is not an Exception (an interrupt) goes through unchanged, and
+    the process leaves service the same way: `on_leave` runs, so a runtime
+    the hook had half built does not keep the grant's credentials. Also
+    when `on_leave` itself fails during that leave."""
+    runtime, events, interrupted = {}, [], [True]
+
+    def build_runtime():
+        runtime["credentials"] = signin.auth.credentials
+        events.append("built")
+        if interrupted:
+            raise KeyboardInterrupt()
+
+    def drop_runtime():
+        events.append("dropped")
+        runtime.clear()
+        if leave == "raises":
+            raise KeyError("nothing to drop")
+    world.active("rt-A")
+    signin = started(world, on_activate=build_runtime, on_leave=drop_runtime)
+    stored = world.files()
+
+    with pytest.raises(KeyboardInterrupt):
+        signin.require()
+    assert events == ["built", "dropped"] and runtime == {}
+    assert not signin.auth.in_service and signin.auth.credentials is None
+    assert world.files() == stored
+    if leave == "raises":
+        assert leave_hook_failed("KeyError") in capsys.readouterr().err
+
+    interrupted.clear()
+    events.clear()
+    assert signin.require() is None and events == ["built"]
+    assert runtime["credentials"] is signin.auth.credentials and served_with(world, signin) == "rt-A"
+
+
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
     """Two servers on one data directory, as Casa runs them: both serve the
     stored sign-in, and both move to the one that replaces it."""
