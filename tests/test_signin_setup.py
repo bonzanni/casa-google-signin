@@ -761,6 +761,37 @@ def test_setup_says_connected_only_with_every_permission_in_service_here(world, 
     assert granted == SCOPES
 
 
+def test_setup_leaves_in_service_a_record_whose_scopes_differ_only_in_order(world):
+    """This process serves a sign-in with every permission. While its setup
+    asks Google, another process completes a second sign-in of the session
+    with the same refresh token, the same mint time and the same
+    permissions, listed in another order. Setup starts over on that record
+    and finds this process already serving it: what was granted is the same,
+    so nothing is brought into service again and the next call asks Google
+    for nothing."""
+    service = serving(world, "rt-same", generation=SAME_INSTANT, flow="0" * 64)
+    other = world.restart()
+    reordered = tuple(reversed(SCOPES))
+    later = world.attempt("rt-same", minted_ts=SAME_INSTANT, scopes=reordered)
+    activations = []
+    service.auth.on_activate = lambda: activations.append(service.auth.active_refresh_token)
+
+    def the_other_process_completes_it():
+        assert world.collect(other)["promoted"]
+    with world.interleave("refresh", the_other_process_completes_it, after=True):
+        result = service.setup()
+
+    stored = world.raw("active")
+    assert (stored["refresh_token"], stored["generation"], stored["flow"]) == (
+        "rt-same", SAME_INSTANT, later)
+    assert tuple(stored["scopes"]) == reordered
+    assert result == already_connected() and nothing_made(world)
+    assert activations == [] and service.in_service
+    before = asked(world)
+    assert world.call(service.auth) == "rt-same"
+    assert asked(world) == before
+
+
 @pytest.mark.parametrize("key", ["flow", "generation", "committed_ts"])
 def test_setup_compares_the_whole_record_before_it_makes_a_link(world, key):
     """Any stored key that differs makes it another record, and the decision

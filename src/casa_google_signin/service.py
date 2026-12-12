@@ -382,9 +382,10 @@ class Service:
         The record is compared whole, every stored key: the same refresh
         token under another flow or with other scopes is another sign-in.
         "In service" means in service on this record: same mint time, same
-        refresh token and same scopes, because two sign-ins can share a
-        mint time, and a refresh token too when only what was granted
-        differs. A process already in service on it is left alone.
+        refresh token and the same scopes (in any order), because two
+        sign-ins can share a mint time, and a refresh token too when only
+        what was granted differs. A process already in service on it is left
+        alone.
 
         The lock is waited for; no call to Google is made under it. A read
         fault raises SignInUnreadable.
@@ -400,7 +401,7 @@ class Service:
                 serving = (auth.in_service
                            and auth.active_generation == current.generation
                            and auth.active_refresh_token == current.refresh_token
-                           and auth.active_scopes == current.scopes)
+                           and set(auth.active_scopes) == set(current.scopes))
                 if live and not serving:
                     other = self.other_session(current)
                     if other is not None:
