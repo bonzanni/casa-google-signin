@@ -25,7 +25,6 @@ from casa_google_signin.google_mcp import GoogleMcp
 from casa_google_signin.locks import collect_lock, held
 from casa_google_signin.service import Service
 from casa_google_signin.testing.example import EXAMPLE_CONFIG
-from casa_google_signin.testing.fake_casa import state_hash
 from casa_google_signin.token_store import ACTIVE_NAME, EPOCH_NAME, STAGED_NAME
 
 OP = "operator@example.com"
@@ -63,16 +62,6 @@ def served_with(world, signin) -> str:
     client is made with."""
     access_token, _scopes = signin.auth.google_grant()
     return world.google.behind(access_token)
-
-
-def use_the_link(world, token: str) -> str:
-    """The user opens the newest link and grants access: Casa has a result
-    for it. Returns the flow."""
-    state, _meta = world.casa.mints[-1]
-    flow = state_hash(state)
-    world.google.code(f"code-{flow}", token, OP, SCOPES)
-    world.casa.redirect(flow, [["code", f"code-{flow}"]])
-    return flow
 
 
 # ── Building it ──────────────────────────────────────────────────────────────
@@ -228,7 +217,7 @@ def test_a_sign_in_from_the_first_call_to_the_erase(world):
 
     answer = signin.setup()
     assert set(answer) == {"auth_url", "redirect_uri", "instructions"}
-    use_the_link(world, "rt-A")
+    world.user_signs_in("rt-A")
 
     collected = signin.collect()
     assert collected["promoted"] is True and collected["status"] == "ok"

@@ -446,3 +446,41 @@ def test_the_fixture_is_autouse_and_fails_a_test_that_swallowed_the_refusal(
     assert result.returncode != 0, out
     assert "1 passed, 1 error" in out, out    # the body passed; the teardown failed it
     assert words in out, out
+
+
+# ── What a plugin's tests use by name ────────────────────────────────────────
+
+def test_the_names_a_plugins_tests_arrange_situations_with_are_offered_here():
+    """The sign-in lock, the owner key of a record, Casa's name for a flow
+    and the key of setup's link: the same objects the library uses."""
+    from casa_google_signin import locks, records, service, testing
+    from casa_google_signin.testing import fake_casa
+    assert testing.collect_lock is locks.collect_lock
+    assert testing.Owner is records.Owner
+    assert testing.state_hash is fake_casa.state_hash
+    assert testing.AUTH_SLOT == service.AUTH_SLOT == "auth_url"
+    assert {"collect_lock", "Owner", "state_hash", "AUTH_SLOT"} <= set(testing.__all__)
+
+
+def test_the_lock_waits_are_patched_where_the_library_reads_them(signin_world):
+    """`service.RECOVERY_WAIT_S` and `erasure.ERASE_LOCK_WAIT_S` are read
+    each time they are used, so a test patches them in their own module.
+    The testing package offers no copy of them: patching a copy would
+    change nothing, and say nothing about it."""
+    from casa_google_signin import auth_flow, erasure, service, testing
+    assert not hasattr(testing, "RECOVERY_WAIT_S") and not hasattr(testing, "ERASE_LOCK_WAIT_S")
+    world = signin_world
+    world.active("rt-A")
+    waits = []
+    real = service.collect_lock
+
+    def recording(directory, wait=0.0):
+        waits.append(wait)
+        return real(directory, wait)
+    with world.patched(service, "RECOVERY_WAIT_S", 0.01), \
+            world.patched(erasure, "ERASE_LOCK_WAIT_S", 0.02), \
+            world.patched(auth_flow, "collect_lock", recording), \
+            world.patched(erasure, "collect_lock", recording):
+        world.service().require()
+        world.erase()
+    assert 0.01 in waits and 0.02 in waits

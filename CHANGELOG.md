@@ -87,6 +87,13 @@
 - `SignIn.account`, `SignIn.data_dir` and `SignIn.plugin_root`: what the
   object was built with, read-only; `account` is the configured address as
   the library compares it.
+- `casa_google_signin.testing` names what a plugin's tests use:
+  `collect_lock`, `Owner`, `state_hash` and `AUTH_SLOT`; the two lock waits
+  stay in their modules (`service.RECOVERY_WAIT_S`,
+  `erasure.ERASE_LOCK_WAIT_S`), where a test patches them.
+  `casa_callback.REASONS` is public. `world.user_signs_in(...)` is the user
+  using the newest link handed to Casa, and the stand-in broker records the
+  call being served at each hand-over (`call_ids`).
 - An `on_leave` hook that raises is logged by the exception's type alone (its
   text may hold anything the plugin put there) and stops nothing: the call
   that left service goes on to recover, and a full erase deletes and reports,
