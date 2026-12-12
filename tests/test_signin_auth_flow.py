@@ -926,6 +926,26 @@ def test_a_link_of_a_later_epoch_than_the_store_is_not_current_either(signin_wor
     assert codes(world) == [] and world.casa.acked == [flow]
 
 
+def test_the_collector_asks_the_one_epoch_function_about_a_link(signin_world, monkeypatch):
+    """A link is judged by `is_current` and by nothing else, as every other
+    kind of record is: with the function answering no, a ready link of the
+    epoch in force is acked unexchanged, and it was asked with the epoch
+    the link's meta carries."""
+    world = signin_world
+    world.recover()                                          # any sign-in step takes the lock: the directory exists
+    world.erase()
+    world.erase()
+    flow = world.attempt("rt-1")
+    assert world.casa.record(flow)["meta"]["epoch"] == world.store.epoch() == 2
+    asked = []
+    monkeypatch.setattr(world.store, "is_current", lambda epoch: asked.append(epoch) or False)
+    out = world.collect()
+    assert out == {"status": "ok", "messages": [T.old_sign_in], "promoted": False}
+    assert codes(world) == [] and world.casa.acked == [flow]
+    assert world.store.load_active() is None and STAGED_NAME not in world.files()
+    assert asked == [2]
+
+
 def test_an_unused_link_of_the_current_epoch_is_left_alone(signin_world):
     world = signin_world
     flow = world.attempt(awaiting=True)
