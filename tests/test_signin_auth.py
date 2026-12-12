@@ -30,7 +30,8 @@ from google.oauth2.credentials import Credentials
 
 from casa_google_signin import auth as auth_module
 from casa_google_signin import userinfo
-from casa_google_signin.auth import GoogleAuth, missing_scopes, owner_of
+from casa_google_signin.auth import (EXCHANGE, REFRESH, GoogleAuth, classify_token_answer,
+                                     missing_scopes, owner_of)
 from casa_google_signin.errors import (ExchangeConfigError, ExchangeRetryable, ExchangeTerminal,
                                        RefreshConfigError, RefreshRetryable, RefreshScopeError,
                                        RefreshTerminal, SignInUnreadable)
@@ -496,6 +497,107 @@ def test_nothing_else_is_adopted(signin_world, case):
     assert world.auth.active_refresh_token == "rt-1" and world.google.refreshes == []
 
 
+# ── What the token endpoint answered ─────────────────────────────────────────
+
+def _body(**fields) -> bytes:
+    return json.dumps(fields).encode()
+
+
+_GRANT_REFUSED = _body(error="invalid_grant", error_description="Bad Request")
+_TOKENS = _body(access_token="at-1", refresh_token="rt-new", expires_in=3600, token_type="Bearer")
+
+# One rule for both requests the library sends to the token endpoint. Each row:
+# (id, the endpoint's final answer as (status, body) or None for no answer,
+# its class for a code exchange, its class for a refresh). Only "dead" removes
+# a stored sign-in; only "terminal" and "dead" give up an authorization code.
+TOKEN_ANSWERS = [
+    # No answer at all.
+    ("no-answer", None, "retryable", "retryable"),
+    ("nothing-after-a-503", None, "retryable", "retryable"),        # the final answer counts
+    # 2xx, an object holding what the request needs.
+    ("200-tokens", (200, _TOKENS), "success", "success"),
+    ("201-tokens", (201, _TOKENS), "success", "success"),
+    ("200-access-token-only", (200, _body(access_token="at-1", expires_in=3600)),
+     "terminal", "success"),
+    ("200-empty-refresh-token", (200, _body(access_token="at-1", refresh_token="")),
+     "terminal", "success"),
+    ("200-refresh-token-not-text", (200, _body(access_token="at-1", refresh_token=5)),
+     "terminal", "success"),
+    # 2xx, an object without it: the code is spent; a refresh may be asked again.
+    ("200-empty-object", (200, b"{}"), "terminal", "retryable"),
+    ("200-no-access-token", (200, _body(refresh_token="rt-new")), "terminal", "retryable"),
+    ("200-blank-access-token", (200, _body(access_token="  ", refresh_token="rt-new")),
+     "terminal", "retryable"),
+    ("200-access-token-not-text", (200, _body(access_token=5, refresh_token="rt-new")),
+     "terminal", "retryable"),
+    ("200-names-invalid_grant", (200, _GRANT_REFUSED), "terminal", "retryable"),
+    # 2xx, not an object: nothing was said.
+    ("200-json-list", (200, b'["invalid_grant"]'), "retryable", "retryable"),
+    ("200-json-string", (200, b'"invalid_grant"'), "retryable", "retryable"),
+    ("200-empty-body", (200, b""), "retryable", "retryable"),
+    ("200-html", (200, b"<html>invalid_grant</html>"), "retryable", "retryable"),
+    ("200-not-utf8", (200, b'\xff\xfe{"error": "invalid_grant"}'), "retryable", "retryable"),
+    ("204-empty-body", (204, b""), "retryable", "retryable"),
+    # Not a 2xx and not a 4xx, or a 429: the endpoint did not decide, whatever its body says.
+    ("301-invalid_grant", (301, _GRANT_REFUSED), "retryable", "retryable"),
+    ("302-invalid_grant", (302, _GRANT_REFUSED), "retryable", "retryable"),
+    ("307-invalid_grant", (307, _GRANT_REFUSED), "retryable", "retryable"),
+    ("429-invalid_grant", (429, _GRANT_REFUSED), "retryable", "retryable"),
+    ("500-invalid_grant", (500, _GRANT_REFUSED), "retryable", "retryable"),
+    ("502-invalid_grant", (502, _GRANT_REFUSED), "retryable", "retryable"),
+    ("503-invalid_grant", (503, _GRANT_REFUSED), "retryable", "retryable"),
+    ("504-invalid_grant", (504, _GRANT_REFUSED), "retryable", "retryable"),
+    ("600-invalid_grant", (600, _GRANT_REFUSED), "retryable", "retryable"),
+    # 4xx, an object whose error is exactly a code that names the grant.
+    ("400-invalid_grant", (400, _GRANT_REFUSED), "dead", "dead"),
+    ("401-invalid_grant", (401, _GRANT_REFUSED), "dead", "dead"),
+    ("403-invalid_grant", (403, _GRANT_REFUSED), "dead", "dead"),
+    ("400-invalid_token", (400, _body(error="invalid_token")), "dead", "dead"),
+    ("400-invalid_grant-with-subtype",
+     (400, _body(error="invalid_grant", error_subtype="invalid_rapt")), "dead", "dead"),
+    ("400-invalid_scope", (400, _body(error="invalid_scope")), "scope", "scope"),
+    # 4xx, any other code: the client or the request was refused, not the grant.
+    ("400-invalid_client", (400, _body(error="invalid_client")), "configuration", "configuration"),
+    ("401-invalid_client", (401, _body(error="invalid_client", error_description="Unauthorized")),
+     "configuration", "configuration"),
+    ("400-unauthorized_client", (400, _body(error="unauthorized_client")),
+     "configuration", "configuration"),
+    ("400-redirect_uri_mismatch", (400, _body(error="redirect_uri_mismatch")),
+     "configuration", "configuration"),
+    ("400-server_error", (400, _body(error="server_error")), "configuration", "configuration"),
+    ("400-code-with-spaces-in-capitals", (400, _body(error=" INVALID_GRANT ")),
+     "configuration", "configuration"),
+    ("400-code-in-mixed-case", (400, _body(error="Invalid_Grant")), "configuration", "configuration"),
+    ("400-scope-code-with-spaces", (400, _body(error=" invalid_scope ")),
+     "configuration", "configuration"),
+    ("400-empty-code", (400, _body(error="")), "configuration", "configuration"),
+    # 4xx without an object, or without a code that is text: nothing was said.
+    ("400-code-in-a-list", (400, _body(error=["invalid_grant"])), "retryable", "retryable"),
+    ("400-code-is-a-number", (400, _body(error=17)), "retryable", "retryable"),
+    ("400-code-is-null", (400, _body(error=None)), "retryable", "retryable"),
+    ("400-no-code", (400, b"{}"), "retryable", "retryable"),
+    ("400-json-list", (400, b'["invalid_grant"]'), "retryable", "retryable"),
+    ("400-json-string", (400, b'"invalid_grant"'), "retryable", "retryable"),
+    ("400-plain-text", (400, b"invalid_grant: upstream response could not be verified"),
+     "retryable", "retryable"),
+    ("400-empty-body", (400, b""), "retryable", "retryable"),
+    ("403-empty-body", (403, b""), "retryable", "retryable"),
+    ("404-html", (404, b"<html>invalid_grant</html>"), "retryable", "retryable"),
+]
+
+
+@pytest.mark.parametrize("answer, exchange, refresh", [row[1:] for row in TOKEN_ANSWERS],
+                         ids=[row[0] for row in TOKEN_ANSWERS])
+def test_one_rule_classifies_what_the_token_endpoint_answered(answer, exchange, refresh):
+    assert classify_token_answer(EXCHANGE, answer) == exchange
+    assert classify_token_answer(REFRESH, answer) == refresh
+
+
+def test_the_rule_reads_a_body_handed_over_as_text_the_same_way():
+    assert classify_token_answer(REFRESH, (400, _GRANT_REFUSED.decode())) == "dead"
+    assert classify_token_answer(REFRESH, (200, _TOKENS.decode())) == "success"
+
+
 # ── How a refresh failure is classified ──────────────────────────────────────
 
 def _refresh_raising(monkeypatch, exc):
@@ -547,12 +649,10 @@ def test_a_refresh_error_without_a_retryable_attribute_is_never_dead_without_an_
         auth.probe_refresh("rt-1")
 
 
-_GRANT_REFUSED = b'{"error": "invalid_grant", "error_description": "Bad Request"}'
-
 # (id, the token endpoint's answer to a refresh: (status, body), or an
 # exception the transport raises; the kind of failure it is). Only a 4xx
 # answer whose body parses as an object naming the grant says it is dead.
-TOKEN_ANSWERS = [
+REFRESH_ANSWERS = [
     ("400-invalid_grant", (400, _GRANT_REFUSED), RefreshTerminal),
     ("401-invalid_grant", (401, _GRANT_REFUSED), RefreshTerminal),
     ("400-invalid_token", (400, b'{"error": "invalid_token"}'), RefreshTerminal),
@@ -616,8 +716,8 @@ def answering(monkeypatch):
 
 
 @pytest.mark.parametrize("owned", [True, False], ids=["owned", "not-owned"])
-@pytest.mark.parametrize("answer, kind", [row[1:] for row in TOKEN_ANSWERS],
-                         ids=[row[0] for row in TOKEN_ANSWERS])
+@pytest.mark.parametrize("answer, kind", [row[1:] for row in REFRESH_ANSWERS],
+                         ids=[row[0] for row in REFRESH_ANSWERS])
 def test_only_a_definite_refusal_of_the_grant_removes_it(signin_world, answering, answer, kind, owned):
     """What Google answered, as google-auth reads it, decides the kind; only
     the dead kind removes the stored sign-in, and a record this session does

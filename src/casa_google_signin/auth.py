@@ -57,12 +57,80 @@ _UNEXPANDED = re.compile(r"\$\{[A-Z_][A-Z0-9_]*\}")
 # code. `invalid_grant` (RFC 6749 §5.2) is what Google returns for a revoked
 # or expired refresh token and for a spent, expired or mismatched code;
 # `invalid_token` (RFC 6750 §3.1) is the same verdict under another name.
-# Everything else that is not retryable (`invalid_client` after a rotated
-# secret, `unauthorized_client`, `redirect_uri_mismatch`, an error raised
-# before any request, a body that cannot be parsed) is a configuration
-# failure, and that is the default side: destroying a working sign-in needs
-# positive evidence that it is dead.
 _CREDENTIAL_DEAD_CODES = frozenset({"invalid_grant", "invalid_token"})
+
+# The two requests the library sends to the token endpoint, and the fields a
+# usable answer to each must hold.
+EXCHANGE, REFRESH = "exchange", "refresh"
+_NEEDED = {EXCHANGE: ("refresh_token", "access_token"), REFRESH: ("access_token",)}
+
+# The classes of an answer (`classify_token_answer`).
+SUCCESS, RETRYABLE, TERMINAL = "success", "retryable", "terminal"
+DEAD, SCOPE, CONFIGURATION = "dead", "scope", "configuration"
+
+
+def _json_object(body) -> dict | None:
+    """`body` parsed as JSON when that gives an object, else None."""
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError, RecursionError):     # no text, not JSON, or nested too deep
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def classify_token_answer(asked: str, answer) -> str:
+    """The class of the token endpoint's final answer to an `EXCHANGE` or a
+    `REFRESH`. `answer` is (HTTP status, body) as the endpoint itself sent
+    them, with no redirect followed, or None when it sent nothing (a
+    timeout, a connection that failed).
+
+    This is the one place that decides what an answer means. It reads only
+    the status and the body: never an exception's text, never what a client
+    library made of the answer.
+
+    - no answer: retryable
+    - 2xx, an object holding every field the request needs, each a string
+      that is not blank: success
+    - 2xx, an object without them: terminal for an exchange (the code is
+      spent and nothing can be stored), retryable for a refresh
+    - 2xx, not an object: retryable
+    - 429, or any status that is neither 2xx nor 4xx: retryable
+    - 4xx, an object whose `error` is exactly a code that names the grant
+      (`invalid_grant`, `invalid_token`): dead
+    - 4xx, `error` exactly `invalid_scope`: scope
+    - 4xx, `error` any other string: configuration (the client or the
+      request was refused: `invalid_client` after a rotated secret,
+      `redirect_uri_mismatch`)
+    - 4xx, not an object, or `error` not a string: retryable
+
+    Only "dead" justifies removing a stored sign-in, and it needs Google's
+    own definite word: a refusal (4xx) whose parsed body names the grant,
+    with the code compared as it was sent, neither trimmed nor lower-cased.
+    A busy or failing endpoint (429, 5xx), a redirect (3xx) and a body that
+    names no code say nothing about the grant, whatever else they hold, and
+    are worth asking again. An authorization code is given up on "dead" and
+    on "terminal" only.
+    """
+    if answer is None:
+        return RETRYABLE
+    status, body = answer
+    said = _json_object(body)
+    if 200 <= status < 300:
+        if said is None:
+            return RETRYABLE
+        if all(isinstance(said.get(field), str) and said[field].strip() for field in _NEEDED[asked]):
+            return SUCCESS
+        return TERMINAL if asked == EXCHANGE else RETRYABLE
+    if status == 429 or not 400 <= status < 500:
+        return RETRYABLE
+    code = None if said is None else said.get("error")
+    if not isinstance(code, str):
+        return RETRYABLE
+    if code in _CREDENTIAL_DEAD_CODES:
+        return DEAD
+    if code == "invalid_scope":
+        return SCOPE
+    return CONFIGURATION
 
 
 def _server_side(status: int | None) -> bool:
