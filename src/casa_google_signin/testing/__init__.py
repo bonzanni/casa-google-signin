@@ -4,10 +4,12 @@ Never imported at run time: a plugin's server imports nothing from here.
 
 What `network_guard` guarantees, and how:
 
-1. Nothing a test does leaves this machine. This is enforced at the socket,
-   for every client alike: a connection or name lookup for anything but this
-   machine (localhost, a loopback address, a Unix socket) is recorded and
-   refused. Proxy settings are cleared on entry, so no client is sent
+1. No connection a test opens leaves this machine. This is enforced at the
+   socket, for every client alike: a connection (TCP or Unix stream socket)
+   or name lookup for anything but this machine (localhost, a loopback
+   address, a Unix socket) is recorded and refused. Datagrams sent without
+   connecting are not checked, because none of the clients the library uses
+   sends any. Proxy settings are cleared on entry, so no client is sent
    through a proxy that would hide the real destination. This is the whole
    protection against the real network.
 
