@@ -362,6 +362,18 @@ def test_the_link_the_user_opens_is_the_one_casa_posted_not_one_made_after_it(si
     assert world.user_signs_in("rt-1") == state_hash(posted)
 
 
+def test_of_two_links_handed_to_casa_the_user_opens_the_newer(signin_world):
+    """Setup ran twice and Casa took both links: the user opens the one
+    posted last."""
+    world = signin_world
+    assert world.service().setup()["auth_url"] == "casa-cap-%032x" % 1
+    assert world.service().setup()["auth_url"] == "casa-cap-%032x" % 2
+    (first, _), (second, _) = world.casa.mints
+    assert world.casa.awaits_redirect(state_hash(first))
+    assert world.user_signs_in("rt-1") == state_hash(second) != state_hash(first)
+    assert world.casa.awaits_redirect(state_hash(first))
+
+
 def test_the_broker_records_the_call_being_served_at_each_hand_over(signin_world):
     """A plugin checks that its tool wrapper enters `SignIn.serving` by
     calling its setup tool as Claude Code does and reading the id the link
