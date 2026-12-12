@@ -50,10 +50,11 @@ runs, and the erase finds it running: nothing was erased.
 The erase waits for a lock at two places only: for the sign-in lock, where
 it holds nothing, and for the walk context, where it holds the sign-in lock
 and the outer context. What it runs for the plugin on the way (`on_leave`,
-`before_delete`) waits for no lock. So no wait can close a circle through an
-erase as long as the outer context never waits and the walk context's lock
-is an innermost one: whoever holds it waits for nothing while holding it
-(`EraseConfig` says what each of them must keep to).
+`before_delete`) waits for nothing that another process has to do first. So
+no wait can close a circle through an erase as long as the outer context
+never waits and the walk context's lock is an innermost one: whoever holds
+it waits for nothing while holding it (`EraseConfig` says what each of them
+must keep to).
 """
 from __future__ import annotations
 
@@ -100,7 +101,8 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
     `service` is the session: `service.auth` is its `GoogleAuth`, and
     `service.leave()` takes the process out of service. `before_delete` runs
     under every lock just before the walk, for in-memory state that would
-    otherwise write deleted files back; it waits for no lock.
+    otherwise write deleted files back; it waits for nothing another
+    process has to do first.
 
     The sign-in lock is taken first and held to the end of the walk, so no
     collect pass or recovery stages or promotes a grant between the epoch

@@ -59,8 +59,9 @@
   to so that none of these waits is for another: the outer context answers
   at once; the walk lock is an innermost one, which nobody waits under; and
   what the library runs for the plugin under its locks (`on_activate`,
-  `on_leave`, `before_delete`, `identity`) waits for no lock but an
-  innermost one.
+  `on_leave`, `before_delete`, `identity`) waits for nothing that another
+  process or call has to do first (a lock, a process ending, a reply), an
+  innermost lock aside.
 - `casa_google_signin.testing`: `FakeGoogleAccounts` (google-auth's refresh,
   the token endpoint and userinfo, answered by refresh token and OAuth
   client), `FakeCasa` (the real callback client over a temporary spool, and

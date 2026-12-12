@@ -61,10 +61,12 @@ class SignIn:
 
     Both hooks can run under the sign-in lock, and `on_leave`, in an erase,
     inside the plugin's `EraseConfig.outer_context` too. Neither waits for
-    a lock, whichever it is: one attempt, and on without it if it is not
-    free. Neither calls `require`, `setup`, `collect` or `erase`. The one
-    lock a hook may wait for is an innermost one, which nobody waits under
-    (`EraseConfig` says why, and the same for `before_delete`).
+    anything that another process, or another call in this one, has to do
+    first: a lock (one attempt, and on without it if it is not free), a
+    process ending, a reply from one. Neither calls `require`, `setup`,
+    `collect` or `erase`. The one thing a hook may wait for is an innermost
+    lock, which nobody waits under (`EraseConfig` says why, and the same
+    for `before_delete`).
 
     What either hook raises is named by its type alone, never its text, in
     every answer and every log line: the text is the plugin's, a token
@@ -162,7 +164,8 @@ class SignIn:
         also ends the sign-in, or the data-only one. `before_delete` is the
         plugin's own last step before anything is deleted, run under the
         sign-in lock and inside the plugin's two `EraseConfig` contexts; like
-        the hooks, it waits for no lock. The answer is
+        the hooks, it waits for nothing another process has to do first.
+        The answer is
         `{"erasure": "complete" | "incomplete", "report": ...}`."""
         return erasure.erase(self.service, keep_sign_in=keep_sign_in, before_delete=before_delete)
 

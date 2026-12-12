@@ -99,12 +99,15 @@ class EraseConfig:
     under these locks: `on_activate` and `on_leave` (under the sign-in lock;
     `on_leave` in an erase inside `outer_context` too), an erase's
     `before_delete` (inside all three) and `PluginConfig.identity` (under
-    the sign-in lock). None of them waits for a lock, whichever it is: one
-    attempt, and on without it if it is not free; and none calls the
-    sign-in. A lock the plugin's work takes only after its call to the
-    sign-in returned is no exception: its holder may be waiting for the lock
-    `outer_context` tries, which the erase that runs the hook holds. The one
-    lock they may wait for is an innermost one, as `walk_context`'s is."""
+    the sign-in lock). None of them waits for anything that another
+    process, or another call in this one, has to do first: a lock (one
+    attempt, and on without it if it is not free), a process ending, a
+    reply from one; and none calls the sign-in. `identity` asking Google is
+    no such wait: Google's answer waits for nothing of the plugin's. A lock
+    the plugin's work takes only after its call to the sign-in returned is
+    no exception: its holder may be waiting for the lock `outer_context`
+    tries, which the erase that runs the hook holds. The one thing they may
+    wait for is an innermost lock, as `walk_context`'s is."""
     # Names in the data directory that no erase deletes, beside the sign-in
     # lock and the epoch: the plugin's own lock files. Never a sign-in file.
     extra_keep: frozenset[str] = frozenset()
