@@ -90,6 +90,22 @@ def test_it_runs_once_however_often_the_point_is_reached_again(signin_world):
     assert ran == [0] and there.reached == 1
 
 
+def test_a_block_is_entered_once(signin_world):
+    """A block keeps what happened while it was open. Entered a second time
+    it would pass on its first run, for an operation in which the other
+    session never ran: refused instead."""
+    world = signin_world
+    ran = []
+    block = world.interleave("epoch", lambda: ran.append(world.store.epoch()))
+    with block:
+        world.store.epoch()
+    second = []
+    with pytest.raises(AssertionError, match="entered once.*world.interleave"):
+        with block:
+            second.append(world.store.epoch())
+    assert ran == [0] and second == [] and block.reached == 1
+
+
 def test_nth_picks_which_time(signin_world):
     world = signin_world
     seen = []

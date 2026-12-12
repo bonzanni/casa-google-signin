@@ -62,6 +62,8 @@ opens (or `start()` is called); `after=True` acts right after the call at the
 point returned instead of just before it; `when(*args, **kwargs)` narrows
 the point to the calls it answers True for (a write of one file, say).
 
+A block is entered once; a second `with` on the same block is refused.
+
 Reaching the point is not enough: the block fails unless `run()` was called,
 and `start()` unless the operation is held. With `after=True` a call that
 raises at the point never returns, so nothing runs after it; code under test
@@ -286,6 +288,7 @@ class Interleave(_Listener):
         self._run = run
         self.result = None
         self._error: BaseException | None = None
+        self._entered = False
 
     def act(self) -> None:
         self.acted = True
@@ -299,6 +302,12 @@ class Interleave(_Listener):
             self._error = exc
 
     def __enter__(self) -> "Interleave":
+        # A block keeps what happened while it was open: entered again, its
+        # first run would stand for one that never came.
+        if self._entered:
+            raise AssertionError("an interleave block is entered once: open a new one with "
+                                 "world.interleave(...) for each operation it is around")
+        self._entered = True
         self._listen()
         return self
 
