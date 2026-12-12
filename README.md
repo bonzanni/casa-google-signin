@@ -33,11 +33,16 @@ signin = SignIn(CONFIG, data_dir=DATA_DIR, plugin_root=PLUGIN_ROOT,
                 on_activate=build_runtime, on_leave=drop_runtime)
 
 signin.startup()                    # once, when the server starts
+
+async def call(ctx: Context, **kwargs):   # the server's wrapper around every tool
+    with signin.serving(ctx):
+        return await tool(**kwargs)
 ```
 
 | Call | Where the plugin makes it | What it does |
 |---|---|---|
 | `startup()` | when the server starts | Makes the data directory and reads the three settings from the environment; a missing one ends the process. It reads no sign-in file, takes no lock and asks neither Google nor Casa, so listing the tools never waits on a sign-in. |
+| `serving(ctx)` | around every tool call, in the server's tool wrapper | `with signin.serving(ctx):`, `ctx` being the `mcp` server's Context for the call. While the block runs, a link `setup()` hands to Casa carries the id of the call being served, so Casa posts it under the call that asked for it. A server that leaves it out still works, but every link reaches Casa with no call named. |
 | `require()` | first line of every product tool | Returns when the call can be served. Otherwise raises `NotConnected` with the sentence for the agent: what is wrong and which tool to run. |
 | `setup()` | the setup tool | Answers with a sign-in link handed to Casa, or with why none is needed or can be made now. |
 | `collect()` | the collect tool | Connects a sign-in the user completed. Answers `status`, `messages` and `promoted`. |

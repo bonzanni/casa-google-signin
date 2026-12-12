@@ -7,7 +7,8 @@ A plugin's server holds one `SignIn`, built from its `PluginConfig`:
                     on_activate=build_runtime, on_leave=drop_runtime)
     signin.startup()                  # when the server starts: settings only
 
-    signin.require()                  # first line of every product tool
+    with signin.serving(ctx):         # around every tool call the server serves
+        signin.require()              # first line of every product tool
     signin.setup()                    # the setup tool's answer
     signin.collect()                  # the collect tool's answer
     signin.erase(keep_sign_in=False)  # the two erase tools' answers
@@ -16,10 +17,11 @@ A plugin's server holds one `SignIn`, built from its `PluginConfig`:
 from __future__ import annotations
 
 import os
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Callable
 
-from . import erasure
+from . import casa_broker, erasure
 from .auth import GoogleAuth
 from .casa_callback import CasaCallback
 from .config import EraseConfig, McpConfig, PluginConfig, Texts, ToolNames
@@ -44,7 +46,7 @@ __version__ = (Path(__file__).with_name("VERSION")).read_text(encoding="utf-8").
 
 class SignIn:
     """One plugin process's Google sign-in: everything its server needs,
-    behind six calls.
+    behind seven calls.
 
     `on_activate` runs each time a sign-in comes into service, inside the
     activation and with the grant already in place: the plugin builds there
@@ -89,6 +91,18 @@ class SignIn:
         """
         os.makedirs(self._data_dir, exist_ok=True)
         self.auth.read_env()
+
+    def serving(self, ctx) -> AbstractContextManager[None]:
+        """`with signin.serving(ctx):` around every tool call the server
+        serves, `ctx` being the `mcp` server's Context for that call. While
+        the block runs, a link handed to Casa names the call being served
+        (Claude Code's id for it, from the request's `_meta`), and Casa
+        posts it under that call. Without it the link goes to Casa with no
+        call named.
+
+        Nothing else: no sign-in file is read and no lock is taken. The call
+        is forgotten when the block ends, also when the tool raised."""
+        return casa_broker.serving(ctx)
 
     def require(self) -> None:
         """The gate before every product tool: returns when this call can

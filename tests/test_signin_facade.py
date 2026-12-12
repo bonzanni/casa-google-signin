@@ -13,11 +13,12 @@ import fcntl
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 import casa_google_signin
-from casa_google_signin import SignIn
+from casa_google_signin import SignIn, casa_broker
 from casa_google_signin.casa_callback import CasaCallback
 from casa_google_signin.errors import NotConnected
 from casa_google_signin.google_mcp import GoogleMcp
@@ -307,6 +308,35 @@ def test_the_google_client_takes_the_plugins_configuration_and_a_timeout(world):
     assert signin.google_mcp(timeout=5.0)._timeout == 5.0
     with pytest.raises(TypeError):
         signin.google_mcp(5.0)
+
+
+# ── The tool call being served ───────────────────────────────────────────────
+
+def served_call(call_id) -> SimpleNamespace:
+    """The `mcp` server's Context for a tool call, as far as the library
+    reads it: the request's `_meta`, where Claude Code puts the call's id."""
+    return SimpleNamespace(request_context=SimpleNamespace(meta={"claudecode/toolUseId": call_id}))
+
+
+def test_serving_names_the_call_being_served_while_the_block_runs(world):
+    """A server's tool wrapper enters `serving(ctx)` around every call, so a
+    link handed to Casa during the call carries that call's id."""
+    signin = started(world)
+    assert casa_broker.call_id() is None
+    with signin.serving(served_call("toolu_one")):
+        assert casa_broker.call_id() == "toolu_one"
+        with signin.serving(served_call("toolu_two")):
+            assert casa_broker.call_id() == "toolu_two"
+        assert casa_broker.call_id() == "toolu_one"
+    assert casa_broker.call_id() is None
+
+
+def test_serving_forgets_the_call_when_the_tool_raises(world):
+    signin = started(world)
+    with pytest.raises(NotConnected):
+        with signin.serving(served_call("toolu_one")):
+            signin.require()
+    assert casa_broker.call_id() is None
 
 
 # ── The plugin's runtime: built on activation, dropped on leaving ────────────
