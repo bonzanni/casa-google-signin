@@ -9,6 +9,7 @@ operation held in the middle really holds what it holds.
 """
 import contextlib
 import fcntl
+import os
 import urllib.request
 
 import pytest
@@ -43,9 +44,40 @@ def test_the_other_operation_runs_just_before_the_call_at_the_point(signin_world
 
 def test_with_after_it_runs_once_the_call_has_returned(signin_world):
     world = signin_world
-    with world.interleave("epoch", lambda: bump(world), after=True):
+    with world.interleave("epoch", lambda: bump(world), after=True) as there:
         seen = world.store.epoch()
     assert seen == 0 and world.store.epoch() == 1      # read first, then the other session wrote
+    assert there.selected and there.acted
+
+
+def disk_error(*args, **kwargs):
+    raise OSError(5, "Input/output error")
+
+
+def test_with_after_a_call_that_fails_at_the_point_fails_the_block(signin_world):
+    """`after=True` runs the other operation once the call at the point has
+    returned. A call that raises there never returns, and code under test
+    that takes the error for an answer carries on: the other session never
+    ran, so the block may not pass as if it had."""
+    world = signin_world
+    world.active("rt-A")
+    ran = []
+    with pytest.raises(AssertionError, match="'write' was reached.*did not return.*never ran"):
+        with world.patched(os, "replace", disk_error):
+            with world.interleave("write", lambda: ran.append("ran"), after=True) as there:
+                # The erase's first write, the raised epoch, fails; the erase answers.
+                assert world.erase()["erasure"] == "incomplete"
+    assert ran == [] and world.store.epoch() == 0
+    assert there.selected and not there.acted and there.reached == 1
+
+
+def test_with_after_a_failure_of_the_code_under_test_is_still_the_one_reported(signin_world):
+    world = signin_world
+    with pytest.raises(OSError, match="Input/output error"):
+        with world.patched(os, "replace", disk_error):
+            with world.interleave("write", lambda: None, after=True):
+                with collect_lock(world.dir):
+                    world.store.bump_epoch()
 
 
 def test_it_runs_once_however_often_the_point_is_reached_again(signin_world):
@@ -376,6 +408,20 @@ def test_an_operation_that_never_reaches_its_point_fails_the_test(signin_world):
         world.suspended(lambda: world.erase(), at="refresh").start()
     with collect_lock(world.dir) as mine:
         assert mine                          # and it ended: nothing is left running
+
+
+def test_an_operation_whose_call_at_the_point_fails_is_not_held_after_it(signin_world):
+    """Held `after=True` means held once the call has returned. If it
+    raises and the operation carries on to its end, it was never held, and
+    the failure says why."""
+    world = signin_world
+    world.active("rt-A")
+    erase = world.suspended(lambda: world.erase(), at="write", after=True)
+    with world.patched(os, "replace", disk_error):
+        with pytest.raises(AssertionError, match="ended before it was held.*'write' was reached"
+                                                 ".*did not return"):
+            erase.start()
+    assert erase.finished and erase.selected and not erase.acted
 
 
 def test_what_a_suspended_operation_raises_is_raised_by_the_step_that_meets_it(signin_world):

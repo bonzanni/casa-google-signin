@@ -52,6 +52,13 @@ Google stand-in hands to `urlopen`, where its point is.
 opens (or `start()` is called); `after=True` acts right after the call at the
 point returned instead of just before it; `when(*args, **kwargs)` narrows
 the point to the calls it answers True for (a write of one file, say).
+
+Reaching the point is not enough: the block fails unless `run()` was called,
+and `start()` unless the operation is held. With `after=True` a call that
+raises at the point never returns, so nothing runs after it; code under test
+that takes the error for an answer and carries on would otherwise pass a
+test in which the other session never ran. `selected` says the point was
+reached, `acted` that the other operation ran there.
 """
 from __future__ import annotations
 
@@ -195,7 +202,8 @@ class _Listener:
         self.after = after
         self._when = when
         self.reached = 0            # how many times the point was reached while this listened
-        self.acted = False
+        self.selected = False       # the n-th time came: this is where it acts
+        self.acted = False          # it did act there: the other operation ran, or this one is held
 
     def _listen(self) -> None:
         self._world.hooks.add(self.point, self)
@@ -204,7 +212,7 @@ class _Listener:
         self._world.hooks.remove(self)
 
     def due(self, place: _Place, caller: str, args, kwargs) -> bool:
-        if self.acted:
+        if self.selected:
             return False
         if place.not_from is not None and caller == place.not_from:
             return False
@@ -216,13 +224,20 @@ class _Listener:
         if self.reached != self.nth:
             return False
         # Set before acting: whatever runs at the point crosses the same
-        # boundaries itself, and must pass straight through.
-        self.acted = True
+        # boundaries itself, and must pass straight through. It says only
+        # that this is the place: with `after`, the call at the point comes
+        # first, and if it raises nothing acts here at all.
+        self.selected = True
         return True
 
-    def _never_reached(self) -> str:
-        return (f"the point {self.point!r} was reached {self.reached} time(s), "
-                f"never a {self._ordinal()} time: the order this test names did not happen")
+    def _never_acted(self) -> str:
+        """Why nothing acted at the point."""
+        if not self.selected:
+            return (f"the point {self.point!r} was reached {self.reached} time(s), "
+                    f"never a {self._ordinal()} time: the order this test names did not happen")
+        return (f"the point {self.point!r} was reached a {self._ordinal()} time, and the call "
+                "there did not return: what comes after it never ran, so the order this test "
+                "names did not happen")
 
     def _ordinal(self) -> str:
         return {1: "first", 2: "second", 3: "third"}.get(self.nth, f"{self.nth}th")
@@ -239,6 +254,7 @@ class Interleave(_Listener):
         self._error: BaseException | None = None
 
     def act(self) -> None:
+        self.acted = True
         # What `run` raises is the test's to see, not the interrupted
         # session's: raised here it would arrive inside that session's code,
         # which may well catch it and carry on.
@@ -256,7 +272,7 @@ class Interleave(_Listener):
         if self._error is not None:
             raise self._error
         if exc_type is None and not self.acted:
-            raise AssertionError(self._never_reached())
+            raise AssertionError(self._never_acted())
         return False
 
 
@@ -281,6 +297,7 @@ class Suspended(_Listener):
 
     def act(self) -> None:
         # On the operation's thread, at the point: hand over, and wait.
+        self.acted = True
         self._handover.put("held")
         self._go_on.wait()
 
@@ -309,7 +326,7 @@ class Suspended(_Listener):
             self._close()
             if self._error is not None:
                 raise self._error
-            raise AssertionError("the operation ended before it was held: " + self._never_reached())
+            raise AssertionError("the operation ended before it was held: " + self._never_acted())
         return self
 
     def finish(self):
