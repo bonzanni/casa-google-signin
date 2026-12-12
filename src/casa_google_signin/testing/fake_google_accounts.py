@@ -123,6 +123,11 @@ class FakeGoogleAccounts:
         grant = self.grants.get(token)
         return grant is not None and grant.state != DEAD
 
+    def behind(self, access_token: str) -> str | None:
+        """The refresh token of the grant an access token was issued for:
+        which grant a call carrying that access token is served with."""
+        return self._access.get(access_token)
+
     # ── The two boundaries ───────────────────────────────────────────────────
 
     def install(self, monkeypatch) -> "FakeGoogleAccounts":

@@ -14,12 +14,14 @@ from pathlib import Path
 import pytest
 
 from . import network_guard
-from .. import durable, erasure, locks, records, token_store
+from .. import SignIn, casa_broker, durable, erasure, locks, records, token_store
 from ..auth import GoogleAuth
 from ..auth_flow import collect_pass, recover
+from ..service import Service
 from .example import EXAMPLE_CONFIG
 from .fake_casa import FakeCasa, state_hash
 from .fake_google_accounts import FakeGoogleAccounts
+from .interleave import Hooks, Interleave, Suspended
 
 __all__ = ["no_network", "signin_world", "make_signin_world"]
 
@@ -61,32 +63,30 @@ class ProcessStopped(BaseException):
     the same data directory."""
 
 
-class Session:
-    """What an erase needs of the session that runs it: its sign-in, and a
-    way to take the process out of service."""
-
-    def __init__(self, auth: GoogleAuth):
-        self.auth = auth
-        self.left = 0
-
-    def leave(self) -> None:
-        self.left += 1
-        self.auth.deactivate()
-
-
 class SignInWorld:
     """One data directory with the sessions that share it, Google's account
     side and Casa, for a test.
 
-    `auth` is the session a test acts as; `configure` starts another one on
-    the same directory, with another address or OAuth client, as a restart
-    with changed values does. Earlier sessions keep running with what they
-    were started with: hold on to their `auth` to act as them.
+    Every session is a `SignIn`, built as a plugin's server builds it. A
+    session is named by its `auth`: `auth` is the session a test acts as,
+    `signin(auth)` and `service(auth)` are that session's `SignIn` and
+    `Service`. `configure` starts another session on the same directory,
+    with another address or OAuth client, as a restart with changed values
+    does. Earlier sessions keep running with what they were started with:
+    hold on to their `auth` to act as them.
+
+    `on_activate` and `on_leave` are a plugin's own hooks, as its server
+    passes them. They build and drop the runtime of one process, so they
+    are given to one session: the first, the one `signin()` returns before
+    any other is started, which the plugin's server holds. Every other
+    session is another process and runs none of them; `configure` and
+    `restart` take the hooks of the session they start, for a test in
+    which the server itself is restarted.
     """
 
     SECRET = "client-secret"
 
-    def __init__(self, config, root: Path, monkeypatch):
+    def __init__(self, config, root: Path, monkeypatch, *, on_activate=None, on_leave=None):
         self.config = config
         self.dir = Path(root) / "data"
         self.operator = "operator@example.com"
@@ -95,7 +95,14 @@ class SignInWorld:
         self.google = FakeGoogleAccounts().install(monkeypatch)
         self.casa = FakeCasa(Path(root), monkeypatch, product=config.product, plugin=config.slug)
         self.cb = self.casa.cb
-        self.auth = self.configure(self.operator)
+        # Every link handed to Casa goes to the stand-in broker, which
+        # records it: `casa.broker.deposits`, and `casa.broker.refuse`.
+        monkeypatch.setattr(casa_broker, "deposit_link", self.casa.broker)
+        self.hooks = Hooks(self, monkeypatch)              # see `interleave`
+        self.suspended_operations: list[Suspended] = []
+        self._sessions: list[SignIn] = []
+        self.leaves: list[GoogleAuth] = []     # each time a session's Service took it out of service
+        self.auth = self.configure(self.operator, on_activate=on_activate, on_leave=on_leave)
 
     @property
     def store(self):
@@ -103,21 +110,63 @@ class SignInWorld:
 
     # ── Sessions ─────────────────────────────────────────────────────────────
 
-    def configure(self, address: str, client: str | None = None) -> GoogleAuth:
+    def configure(self, address: str, client: str | None = None, *,
+                  on_activate=None, on_leave=None) -> GoogleAuth:
         """A restart with `address` (and `client`) configured: a new session
-        on the same data directory, which becomes `auth`."""
+        on the same data directory, which becomes `auth`.
+
+        The session has read its settings, as `SignIn.startup()` reads
+        them, and nothing else: the data directory is not made, so a test
+        can begin where the plugin has never run. `on_activate` and
+        `on_leave` are this session's own hooks; it runs no other
+        session's."""
         config = self.config
         self._monkeypatch.setenv(config.client_id_env, client or self.client)
         self._monkeypatch.setenv(config.client_secret_env, self.SECRET)
         self._monkeypatch.setenv(config.user_email_env, address)
-        fresh = GoogleAuth(config, str(self.dir))
-        fresh.read_env()
-        self.auth = fresh
-        return fresh
 
-    def restart(self) -> GoogleAuth:
-        """The same configuration in a new process: nothing in service."""
-        return self.configure(self.auth.subject_email, self.auth.client_id)
+        def left():
+            self.leaves.append(session.auth)
+            if on_leave is not None:
+                on_leave()
+        session = SignIn(config, data_dir=str(self.dir), plugin_root=str(self.casa.plugin_root),
+                         spool_root=str(self.casa.spool_root),
+                         on_activate=on_activate, on_leave=left)
+        # One callback client for every session of a world, `cb`: a test
+        # that replaces one of its calls replaces it for all of them.
+        session.cb = session.service.cb = self.cb
+        session.auth.read_env()
+        self._sessions.append(session)
+        self.auth = session.auth
+        return session.auth
+
+    def restart(self, *, on_activate=None, on_leave=None) -> GoogleAuth:
+        """The same configuration in a new process: nothing in service, and
+        its own hooks."""
+        return self.configure(self.auth.subject_email, self.auth.client_id,
+                              on_activate=on_activate, on_leave=on_leave)
+
+    def signin(self, auth: GoogleAuth | None = None) -> SignIn:
+        """The `SignIn` of a session: what a plugin's server holds."""
+        auth = auth or self.auth
+        for session in self._sessions:
+            if session.auth is auth:
+                return session
+        raise ValueError("that is not a session of this world")
+
+    def service(self, auth: GoogleAuth | None = None) -> Service:
+        """The `Service` of a session. Each time it takes the process out
+        of service, the session is appended to `leaves`."""
+        return self.signin(auth).service
+
+    def call(self, auth: GoogleAuth | None = None) -> str:
+        """One product call by a session: the gate every product tool
+        starts with, then the grant for Google. Returns the refresh token of
+        the grant the call was served with; raises what the gate raises."""
+        auth = auth or self.auth
+        self.service(auth).require()
+        access_token, _scopes = auth.google_grant()
+        return self.google.behind(access_token)
 
     # ── Casa and Google, for one sign-in ─────────────────────────────────────
 
@@ -195,7 +244,7 @@ class SignInWorld:
 
     def erase(self, keep_sign_in: bool = False, auth: GoogleAuth | None = None, **kwargs) -> dict:
         """One of the two erases, run by this session."""
-        return erasure.erase(Session(auth or self.auth), keep_sign_in=keep_sign_in, **kwargs)
+        return self.signin(auth).erase(keep_sign_in=keep_sign_in, **kwargs)
 
     # ── The data directory ───────────────────────────────────────────────────
 
@@ -263,6 +312,28 @@ class SignInWorld:
             patch.setattr(target, name, stopping)
             yield
 
+    # ── Two sessions, step by step (see the `interleave` module) ─────────────
+
+    def interleave(self, point, run, *, nth: int = 1, after: bool = False, when=None) -> Interleave:
+        """`with world.interleave(point, run):` calls `run()`, another
+        session's whole operation, the first time the block reaches `point`:
+        "epoch", "active", "staged", "lock", "write", "unlink", "refresh",
+        "exchange", "identity", "mint", "ack" or "deposit". The block fails
+        if the point was never reached."""
+        return Interleave(self, point, run, nth=nth, after=after, when=when)
+
+    def suspended(self, operation, at, *, nth: int = 1, after: bool = False, when=None) -> Suspended:
+        """An operation to hold in the middle: `.start()` runs it on its
+        own thread until it reaches the point `at` and returns once it is
+        held there, holding what it holds; `.finish()` lets it end and
+        returns its result."""
+        return Suspended(self, operation, at, nth=nth, after=after, when=when)
+
+    def close(self) -> None:
+        """The end of the test: no operation is left held."""
+        for operation in self.suspended_operations:
+            operation.release()
+
     @contextlib.contextmanager
     def writes(self):
         """While open, records every write and removal of a file in the data
@@ -301,16 +372,26 @@ class SignInWorld:
 @pytest.fixture
 def make_signin_world(tmp_path, monkeypatch):
     """Builds the sign-in world for a plugin's own configuration:
-    `make_signin_world(config)`. One world per test."""
-    def make(config) -> SignInWorld:
-        return SignInWorld(config, tmp_path, monkeypatch)
-    return make
+    `make_signin_world(config)`, with the plugin's `on_activate` and
+    `on_leave` hooks when it has them. `world.signin()` is then the object
+    the plugin's server holds, and the one session the hooks run for. One
+    world per test."""
+    made: list[SignInWorld] = []
+
+    def make(config, *, on_activate=None, on_leave=None) -> SignInWorld:
+        made.append(SignInWorld(config, tmp_path, monkeypatch,
+                                on_activate=on_activate, on_leave=on_leave))
+        return made[-1]
+    yield make
+    for world in made:
+        world.close()
 
 
 @pytest.fixture
 def signin_world(make_signin_world) -> SignInWorld:
-    """The sign-in world for the example configuration: the real sign-in
-    code on a temporary data directory, the real callback client over a
-    temporary spool, and stand-ins for what Google's account side and Casa
-    do. A plugin's conftest defines its own with `make_signin_world`."""
+    """The sign-in world for the example configuration: a real `SignIn`
+    per session on a temporary data directory, the real callback client
+    over a temporary spool, and stand-ins for what Google's account side
+    and Casa do. A plugin's conftest defines its own with
+    `make_signin_world`."""
     return make_signin_world(EXAMPLE_CONFIG)

@@ -17,12 +17,14 @@ import json
 
 import pytest
 
-from casa_google_signin import auth_flow, durable
+from casa_google_signin import SignIn, auth_flow, casa_broker, durable
 from casa_google_signin.auth import AUTH_URI, GoogleAuth
 from casa_google_signin.casa_broker import DepositFailed
-from casa_google_signin.errors import CallbackUnavailable, SignInUnreadable
+from casa_google_signin.errors import CallbackUnavailable, NotConnected, SignInUnreadable
 from casa_google_signin.locks import collect_lock
+from casa_google_signin.service import Service
 from casa_google_signin.testing import scenario
+from casa_google_signin.testing.example import EXAMPLE_CONFIG
 from casa_google_signin.testing.fake_casa import FIRST_MINT_TS, MINT_STEP_S, state_hash
 from casa_google_signin.testing.fixtures import ProcessStopped
 from casa_google_signin.testing.scenario import every_sign_in_path
@@ -127,6 +129,23 @@ def test_the_broker_records_a_deposit_or_refuses_it(signin_world):
     assert len(broker.deposits) == 1
 
 
+def test_a_link_handed_to_casa_in_a_world_reaches_the_stand_in_broker(signin_world):
+    """The library hands a link over through `casa_broker.deposit_link`,
+    looked up when it is called: in a world that is the stand-in, so no
+    test needs Casa's socket."""
+    world = signin_world
+    reference = casa_broker.deposit_link("auth_url", "https://accounts.google.com/x",
+                                         label="Sign in", caption="Open it")
+    assert reference == "casa-cap-%032x" % 1
+    assert world.casa.broker.deposits == [
+        ("auth_url", "https://accounts.google.com/x", "Sign in", "Open it")]
+    world.casa.broker.refuse = "slot_taken"
+    with pytest.raises(DepositFailed) as refused:
+        casa_broker.deposit_link("auth_url", "https://accounts.google.com/y", label="Sign in",
+                                 caption="Open it")
+    assert refused.value.code == "slot_taken" and len(world.casa.broker.deposits) == 1
+
+
 # ── The world ────────────────────────────────────────────────────────────────
 
 def test_a_new_world_has_no_data_directory_and_one_configured_session(signin_world):
@@ -146,6 +165,71 @@ def test_configure_starts_another_session_and_leaves_the_earlier_one_as_it_was(s
     assert first.store.dir == second.store.dir
     third = world.restart()
     assert third is not second and third.owner == second.owner and not third.in_service
+
+
+def test_every_session_of_a_world_is_a_sign_in_as_a_plugin_builds_it(signin_world):
+    """A session is named by its `auth`; its `SignIn` and its `Service` are
+    the ones a plugin's server would hold."""
+    world = signin_world
+    first = world.auth
+    session = world.signin()
+    assert isinstance(session, SignIn) and session.config is world.config
+    assert session.auth is first and session.service is world.service()
+    assert session.store.dir == world.dir
+    second = world.configure("jo@example.org", "client-new")
+    assert world.signin() is not session and world.signin().auth is second
+    assert world.signin(first) is session and world.service(first) is session.service
+    # One callback client for all of them: a replaced call is replaced for each.
+    assert session.cb is world.cb and world.signin().cb is world.cb
+    assert session.service.cb is world.cb
+    with pytest.raises(ValueError):
+        world.signin(object())
+
+
+def test_a_plugins_hooks_run_for_the_session_its_server_holds_and_no_other(make_signin_world):
+    """A plugin's hooks build and drop the runtime of one process: the one
+    whose `SignIn` its server holds, the world's first session. Another
+    session is another process. Its coming into service and its leaving
+    run none of them, while the world lists every session that left."""
+    events = []
+    world = make_signin_world(EXAMPLE_CONFIG, on_activate=lambda: events.append("activated"),
+                              on_leave=lambda: events.append("left"))
+    world.active("rt-1")
+    session = world.signin()
+    other = world.restart()
+
+    world.signin(other).require()                        # the other process comes into service
+    assert events == [] and not session.auth.in_service
+    session.require()
+    assert events == ["activated"] and world.leaves == []
+
+    assert world.erase(auth=other)["erasure"] == "complete"
+    assert events == ["activated"] and world.leaves == [other]      # the erasing process left
+    assert session.auth.in_service                       # until its own next call
+    with pytest.raises(NotConnected):
+        session.require()
+    assert events == ["activated", "left"]
+    assert world.leaves == [other, session.auth]
+
+
+def test_another_session_is_given_its_own_hooks(signin_world):
+    """A test that restarts the plugin's server gives the new session the
+    hooks, as the new process would."""
+    world = signin_world
+    world.active("rt-1")
+    mine, theirs = [], []
+    first = world.restart(on_activate=lambda: mine.append("activated"),
+                          on_leave=lambda: mine.append("left"))
+    second = world.configure("operator@example.com", "client-example",
+                             on_activate=lambda: theirs.append("activated"),
+                             on_leave=lambda: theirs.append("left"))
+    world.signin(first).require()
+    assert (mine, theirs) == (["activated"], [])
+    world.signin(second).require()
+    assert (mine, theirs) == (["activated"], ["activated"])
+    assert world.erase(auth=second)["erasure"] == "complete"
+    assert (mine, theirs) == (["activated"], ["activated", "left"])
+    assert world.leaves == [second]
 
 
 def test_a_stop_is_not_an_error_the_code_under_test_can_handle(signin_world):
@@ -288,3 +372,53 @@ def test_the_run_fails_when_no_decision_was_interrupted(signin_world, monkeypatc
             return instead() if staged_token() == "rt-interrupted" else stop_at(*args, **kwargs)
         monkeypatch.setattr(world, "stop_at", not_stopping)
     _the_run_stops_at(world, "a decision interrupted by a stop is finished later")
+
+
+def _a_running_server_broken(world, how: str) -> dict:
+    """What to replace on `Service` so that one step of a running server
+    goes another way than it is named, with every answer's status and every
+    other step as they were."""
+    texts = world.config.texts
+    probe, setup = Service.probe, Service.setup
+
+    def probe_twice(service, cred):
+        probe(service, cred)
+        return probe(service, cred)
+
+    def leave_without_the_hook(service):
+        service.auth.deactivate()
+
+    def setup_changed(service):
+        out = setup(service)
+        if how == "the-answer-carries-the-url" and out["auth_url"]:
+            return dict(out, auth_url=world.casa.broker.deposits[-1][1])
+        if how == "busy-is-said-as-waiting" and out["instructions"] == texts.setup_check_busy:
+            return dict(out, instructions=texts.setup_waiting)
+        if how == "a-link-over-a-working-sign-in" and out.get("status") == "already_connected":
+            auth_flow.start(service.auth, service.cb)
+        return out
+
+    return {"the-probe-asks-twice": {"probe": probe_twice},
+            "leaving-runs-no-hook": {"leave": leave_without_the_hook}}.get(how, {"setup": setup_changed})
+
+
+A_RUNNING_SERVER_BROKEN = [
+    ("the-probe-asks-twice", "a probe asks Google once and decides nothing"),
+    ("leaving-runs-no-hook", "a dead replacement is removed and the process leaves service"),
+    ("the-answer-carries-the-url", "setup names another session's sign-in and hands over a link"),
+    ("busy-is-said-as-waiting", "setup makes no link while the lock is held elsewhere"),
+    ("a-link-over-a-working-sign-in", "setup's check connects the waiting sign-in and setup says so"),
+]
+
+
+@pytest.mark.parametrize("how, step", A_RUNNING_SERVER_BROKEN,
+                         ids=[how for how, _step in A_RUNNING_SERVER_BROKEN])
+def test_the_run_fails_on_a_step_of_a_running_server_that_went_another_way(signin_world, monkeypatch,
+                                                                         how, step):
+    """The steps of the check, the probe and the setup tool are held to what
+    they name, not to a status alone: how often Google was asked, that the
+    plugin's own runtime was dropped, the sentence said, and which link was
+    made and handed over."""
+    for name, replacement in _a_running_server_broken(signin_world, how).items():
+        monkeypatch.setattr(Service, name, replacement)
+    _the_run_stops_at(signin_world, step)

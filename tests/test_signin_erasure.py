@@ -28,7 +28,7 @@ from casa_google_signin import erasure
 from casa_google_signin.config import EraseConfig
 from casa_google_signin.locks import LOCK_NAME, collect_lock, held
 from casa_google_signin.testing.example import EXAMPLE_CONFIG
-from casa_google_signin.testing.fixtures import ProcessStopped, Session
+from casa_google_signin.testing.fixtures import ProcessStopped
 from casa_google_signin.token_store import (ACTIVE_NAME, EPOCH_NAME, NOTICE_NAME, STAGED_NAME,
                                             TokenStore)
 
@@ -72,10 +72,10 @@ def _mode(path, mode: int):
 @KINDS
 def test_no_data_directory_is_complete_and_creates_nothing(signin_world, keep_sign_in):
     world = signin_world
-    session = Session(world.auth)
+    session = world.service()
     result = erasure.erase(session, keep_sign_in=keep_sign_in)
     assert result == {"erasure": "complete", "report": T.nothing_held}
-    assert not world.dir.exists() and session.left == 0
+    assert not world.dir.exists() and world.leaves == []
 
 
 @KINDS
@@ -119,13 +119,13 @@ def test_a_directory_that_cannot_be_opened_is_incomplete_and_nothing_changed(sig
     world = signin_world
     _populated(world)
     before = world.files()
-    session = Session(world.auth)
+    session = world.service()
     with _mode(world.dir, 0o000):
         result = erasure.erase(session, keep_sign_in=keep_sign_in)
     assert result == {"erasure": "incomplete",
                       "report": T.erase_uninspectable.format(detail="Permission denied")}
     assert world.files() == before and world.store.epoch() == 0
-    assert session.left == 0 and world.auth.in_service
+    assert world.leaves == [] and world.auth.in_service
 
 
 # ── 2. The plugin's own context, entered first ───────────────────────────────
@@ -187,12 +187,12 @@ def test_work_that_must_not_be_interrupted_stops_the_erase_before_anything(hooke
     _populated(world)
     before = world.files()
     hooked.busy = True
-    session = Session(world.auth)
+    session = world.service()
     result = erasure.erase(session, keep_sign_in=keep_sign_in)
     assert result == {"erasure": "incomplete", "report": T.erase_outer_busy.format(
         reason="an example import is running")}
     assert result["report"].startswith("Nothing was erased: an example import is running; ")
-    assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+    assert world.files() == before and world.store.epoch() == 0 and world.leaves == []
     assert hooked.events == ["outer-in:unlocked", "outer-out:unlocked"]      # tried once, no lock taken
 
 
@@ -254,11 +254,11 @@ def test_a_plugins_context_that_cannot_be_entered_changes_nothing(hooked, keep_s
     _populated(world)
     before = world.files()
     hooked.fault = ("outer", fault)
-    session = Session(world.auth)
+    session = world.service()
     result = erasure.erase(session, keep_sign_in=keep_sign_in)
     assert result == {"erasure": "incomplete", "report": T.erase_uninspectable.format(detail=reason)}
     assert result["report"].startswith("Nothing was erased: ") and reason in result["report"]
-    assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+    assert world.files() == before and world.store.epoch() == 0 and world.leaves == []
     assert hooked.events == ["outer-in:unlocked"] and not held(world.dir)
 
 
@@ -274,7 +274,7 @@ def test_a_walk_lock_that_cannot_be_taken_is_incomplete_and_deletes_nothing(hook
     before = world.files()
     hooked.fault = ("walk", fault)
     called = []
-    session = Session(world.auth)
+    session = world.service()
     result = erasure.erase(session, keep_sign_in=keep_sign_in, before_delete=lambda: called.append(1))
     text = T.erase_data_incomplete if keep_sign_in else T.erase_incomplete
     assert result == {"erasure": "incomplete", "report": (
@@ -284,10 +284,10 @@ def test_a_walk_lock_that_cannot_be_taken_is_incomplete_and_deletes_nothing(hook
     assert called == [] and not held(world.dir)
     assert hooked.events == ["outer-in:unlocked", "walk-in:locked", "outer-out:unlocked"]
     if keep_sign_in:
-        assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+        assert world.files() == before and world.store.epoch() == 0 and world.leaves == []
     else:
         assert {name: data for name, data in world.files().items() if name != EPOCH_NAME} == before
-        assert world.store.epoch() == 1 and session.left == 1
+        assert world.store.epoch() == 1 and world.leaves == [world.auth]
     hooked.fault = None                                  # run again, it completes
     assert world.erase(keep_sign_in)["erasure"] == "complete"
 
@@ -300,12 +300,12 @@ def test_only_a_file_fault_entering_a_plugins_context_is_answered(hooked, monkey
     _populated(world)
     hooked.fault = (where, RuntimeError("a mistake in the plugin"))
     with pytest.raises(RuntimeError):
-        erasure.erase(Session(world.auth), keep_sign_in=False)
+        erasure.erase(world.service(), keep_sign_in=False)
     hooked.fault = None
     monkeypatch.setattr(erasure, "_delete_all_but", lambda *_: (_ for _ in ()).throw(
         OSError(5, "Input/output error")))
     with pytest.raises(OSError):
-        erasure.erase(Session(world.auth), keep_sign_in=False)
+        erasure.erase(world.service(), keep_sign_in=False)
 
 
 def test_an_erase_that_changed_nothing_does_not_carry_the_plugins_sentence(hooked, monkeypatch):
@@ -324,12 +324,12 @@ def test_a_busy_lock_changes_nothing(signin_world, monkeypatch, keep_sign_in):
     _populated(world)
     monkeypatch.setattr(erasure, "ERASE_LOCK_WAIT_S", 0.1)
     before = world.files()
-    session = Session(world.auth)
+    session = world.service()
     with collect_lock(world.dir):
         result = erasure.erase(session, keep_sign_in=keep_sign_in)
     assert result == {"erasure": "incomplete", "report": T.erase_busy}
     assert result["report"].startswith("Nothing was erased: ")
-    assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+    assert world.files() == before and world.store.epoch() == 0 and world.leaves == []
 
 
 def test_the_erase_waits_for_a_sign_in_step_to_finish(signin_world):
@@ -399,7 +399,8 @@ def test_an_erase_that_cannot_raise_the_epoch_deletes_nothing(signin_world, monk
     world.erase()                                        # so that an epoch file exists
     _populated(world)
     before = world.files()
-    session = Session(world.auth)
+    session = world.service()
+    world.leaves.clear()                                 # the first erase's
     if fault == "write":
         with monkeypatch.context() as patch:
             patch.setattr(TokenStore, "bump_epoch",
@@ -409,7 +410,7 @@ def test_an_erase_that_cannot_raise_the_epoch_deletes_nothing(signin_world, monk
         with world.unreadable("epoch"):
             result = erasure.erase(session, keep_sign_in=False)
     assert result == {"erasure": "incomplete", "report": T.erase_epoch_failed}
-    assert world.files() == before and session.left == 0
+    assert world.files() == before and world.leaves == []
     assert "could not raise the sign-in epoch" in capsys.readouterr().err
 
 
@@ -436,23 +437,23 @@ def test_the_full_erase_takes_this_process_out_of_service(signin_world, monkeypa
     world = signin_world
     _populated(world)
     assert world.auth.in_service
-    session = Session(world.auth)
+    session = world.service()
     seen = []
     real = session.leave
     monkeypatch.setattr(session, "leave", lambda: (seen.append(
         (world.store.epoch(), held(world.dir), ACTIVE_NAME in _names(world))), real())[1])
     assert erasure.erase(session, keep_sign_in=False)["erasure"] == "complete"
     assert seen == [(1, True, True)]                     # epoch raised, lock held, nothing deleted yet
-    assert session.left == 1 and not world.auth.in_service
+    assert world.leaves == [world.auth] and not world.auth.in_service
 
 
 def test_the_data_only_erase_raises_no_epoch_and_stays_in_service(signin_world):
     world = signin_world
     _populated(world)
-    session = Session(world.auth)
+    session = world.service()
     assert erasure.erase(session, keep_sign_in=True)["erasure"] == "complete"
     assert world.store.epoch() == 0 and EPOCH_NAME not in _names(world)
-    assert session.left == 0 and world.auth.in_service
+    assert world.leaves == [] and world.auth.in_service
     assert world.auth.google_grant()[0]                  # and what it kept still works
 
 

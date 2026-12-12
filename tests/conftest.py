@@ -1,5 +1,5 @@
 """Path setup for the library's tests, in either of their two homes, and
-the one fixture several test files share.
+the fixtures several test files share.
 
 In this repository the tests sit in `tests/` and the package in
 `src/casa_google_signin/`, with the runtime requirements installed in the
@@ -9,8 +9,10 @@ Every test asks the `signin_home` fixture which of the two it runs in, so
 none of them hard-codes a layout.
 """
 import http.server
+import json
 import sys
 import threading
+import types
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,3 +105,48 @@ def serve():
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def refresh_answered(monkeypatch):
+    """`refresh_answered(answer, ...)`: from now on Google's token endpoint
+    gives these answers to a refresh, in order, the last one again to every
+    further request, in place of whatever answered a refresh before (in a
+    sign-in world, its Google stand-in). An answer is (status, body), the
+    body as bytes or as an object sent as JSON, or None for a request that
+    gets no answer.
+
+    The answers are given in google-auth's own transport, so its parsing,
+    its repeats and the library's reading of the answer all run above them;
+    its waits between repeats are skipped. A request for any other URL goes
+    on to the transport installed before. Returns the list of the forms
+    the refreshes posted.
+    """
+    from google.auth import _exponential_backoff
+    from google.auth.exceptions import TransportError
+    from google.auth.transport.requests import Request as AuthRequest
+
+    from casa_google_signin import auth
+
+    monkeypatch.setattr(_exponential_backoff.time, "sleep", lambda _seconds: None)
+
+    def install(*answers) -> list:
+        posted = []
+        installed = AuthRequest.__call__
+
+        def transport(request, *args, **kwargs):
+            url = args[0] if args else kwargs.get("url")
+            if url != auth.TOKEN_URI:
+                return installed(request, *args, **kwargs)
+            answer = answers[min(len(posted), len(answers) - 1)]
+            body = kwargs.get("body")
+            posted.append(dict(urllib.parse.parse_qsl(
+                body.decode() if isinstance(body, bytes) else body or "")))
+            if answer is None:
+                raise TransportError("the connection was reset")
+            status, said = answer
+            data = said if isinstance(said, bytes) else json.dumps(said).encode()
+            return types.SimpleNamespace(status=status, data=data, headers={})
+        monkeypatch.setattr(AuthRequest, "__call__", transport)
+        return posted
+    return install

@@ -45,7 +45,32 @@ def _every_path_with_its_urls(world, monkeypatch) -> tuple[list, list]:
 
 
 def _only_googles_account_side_was_asked(world, guard, done, asked) -> None:
-    assert len(done) > 40                                    # the run really went through its paths
+    assert len(done) > 70                                    # the run really went through its paths
+    # ... those of a running server among them: the check before a call, the
+    # takeover in place, the probe, settle, the erase seen by another process,
+    # and the setup tool in each of its answers.
+    for name in ("a replacement by the same session is taken over in place",
+                 "a dead replacement is removed and the process leaves service",
+                 "a probe asks Google once and decides nothing",
+                 "settle brings a confirmed record into service",
+                 "and a call over it is refused",
+                 "the process that was serving it leaves at its next call",
+                 "setup names another session's sign-in and hands over a link",
+                 "a link Casa refuses is not handed over",
+                 "with nothing stored setup hands over a plain link",
+                 "a closed callback route makes no link",
+                 "setup makes no link while the lock is held elsewhere",
+                 "nor while a finished sign-in is waiting",
+                 "setup's check connects the waiting sign-in and setup says so",
+                 "a sign-in Google cannot be asked about gets no link",
+                 "a refused client is a configuration error",
+                 "a refresh refused for its scopes gets a link for a new consent",
+                 "a working sign-in that lacks a permission gets one too",
+                 "a sign-in that cannot be brought into service is unavailable",
+                 "a sign-in stored while setup decided on a link gets no link over it",
+                 "a sign-in Google calls dead gets a link and is kept",
+                 "setup after the erases hands over a link of the new epoch"):
+        assert name in done
     assert guard.revokes == [] and guard.attempts == []
     assert set(asked) == {TOKEN_URI, USERINFO_URL} and not any(is_revoke(url) for url in asked)
     # It reached Google's account side on every kind of call, so "nothing
@@ -68,15 +93,18 @@ def test_a_revoke_whose_error_is_swallowed_on_one_path_fails_the_run(signin_worl
     """The check has to see a revoke however `urlopen` was called, also when
     the code that asked caught whatever came back."""
     probe = GoogleAuth.probe_refresh
+    planted = []
 
     def probe_then_revoke(auth, *args, **kwargs):
-        try:
-            if form == "keyword":
-                urllib.request.urlopen(url="https://oauth2.googleapis.com/revoke", data=b"token=rt-first")
-            else:
-                urllib.request.urlopen("https://oauth2.googleapis.com/revoke", b"token=rt-first")
-        except Exception:
-            pass
+        if not planted:                                      # one path only: the run's first probe
+            planted.append(form)
+            try:
+                if form == "keyword":
+                    urllib.request.urlopen(url="https://oauth2.googleapis.com/revoke", data=b"token=rt-first")
+                else:
+                    urllib.request.urlopen("https://oauth2.googleapis.com/revoke", b"token=rt-first")
+            except Exception:
+                pass
         return probe(auth, *args, **kwargs)
     monkeypatch.setattr(GoogleAuth, "probe_refresh", probe_then_revoke)
 

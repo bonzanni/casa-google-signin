@@ -5,9 +5,11 @@ under the lock, every written file a complete record.
 `every_sign_in_path(world)` drives the real code in a `SignInWorld` through
 each way a sign-in can go: connected, replaced, refused for each reason,
 kept, dropped, settled by a recovery, left to another session, removed after
-a dead answer, erased both ways. It asserts only that each step went the way
-it is named, so a test that wraps it knows the path really ran; what a test
-checks about the whole run (the guard, a spy) is the test's own.
+a dead answer, checked before a call, taken over in place, probed, settled,
+answered by the setup tool in each of its statuses, erased both ways. It
+asserts only that each step went the way it is named, so a test that wraps
+it knows the path really ran; what a test checks about the whole run (the
+guard, a spy) is the test's own.
 """
 from __future__ import annotations
 
@@ -15,9 +17,11 @@ import re
 import urllib.parse
 
 from .. import auth_flow, erasure, locks
+from .. import service as service_module
 from ..auth import AUTH_URI
 from ..auth_flow import STAGE_VERIFY_LIMIT_S, start
-from ..errors import RefreshTerminal
+from ..errors import NotConnected, RefreshTerminal
+from ..service import Settle
 from ..token_store import ACTIVE_NAME, EPOCH_NAME, STAGED_NAME
 from .fake_casa import state_hash
 from .fixtures import ProcessStopped, SignInWorld
@@ -229,6 +233,201 @@ def every_sign_in_path(world: SignInWorld) -> list[str]:
         served = True
     step("and nothing is served without one", not served)
 
+    # The check before every call, the probe and settle.
+    mine = world.configure(operator.subject_email, operator.client_id)
+    service = world.service(mine)
+
+    def serves(session, token: str) -> bool:
+        """The process of `session` is in service on the grant `token`."""
+        return session.in_service and session.auth.active_refresh_token == token
+
+    def left(session, since: int) -> bool:
+        """The process of `session` was taken out of service by its
+        `Service`, once, and no other was, since `world.leaves` held `since`
+        entries."""
+        return (not session.in_service and len(world.leaves) == since + 1
+                and world.leaves[-1] is session.auth)
+
+    def asked_since(count: int) -> list[str]:
+        """The refresh tokens Google was asked to refresh since `count`."""
+        return [token for token, _client in world.google.refreshes[count:]]
+
+    step("a sign-in for the calls that follow",
+         world.connect("rt-served")["promoted"] and stored() == "rt-served"
+         and serves(service, "rt-served"))
+    asked, leaves = len(world.google.refreshes), len(world.leaves)
+    step("a call is served by the sign-in in service",
+         service.check() is None and asked_since(asked) == []      # the check asks Google nothing
+         and world.call(mine) == "rt-served" and len(world.leaves) == leaves)
+    earlier = service.stored()
+    asked, files = len(world.google.refreshes), world.files()
+    with world.writes() as written:
+        probed = service.probe(earlier)
+    step("a probe asks Google once and decides nothing",
+         probed is None and asked_since(asked) == ["rt-served"]
+         and written == [] and world.files() == files and serves(service, "rt-served"))
+    asked = len(world.google.refreshes)
+    settled = service.settle(earlier, live=True)
+    step("settle confirms the record it was given",
+         settled.result is Settle.OK and settled.record == earlier
+         and asked_since(asked) == [] and serves(service, "rt-served"))
+    world.active("rt-replacement")
+    step("a replacement by the same session is taken over in place",
+         service.check() is None and serves(service, "rt-replacement")
+         and world.call(mine) == "rt-replacement" and asked_since(asked) == ["rt-replacement"]
+         and len(world.leaves) == leaves)
+    settled = service.settle(earlier, live=True)
+    step("settle says a record read earlier is no longer the stored one",
+         settled.result is Settle.CHANGED and settled.record == service.stored()
+         and settled.record.refresh_token == "rt-replacement"
+         and serves(service, "rt-replacement"))
+    world.active("rt-dead-replacement")
+    world.google.kill("rt-dead-replacement")
+    step("a dead replacement is removed and the process leaves service",
+         service.check() == "none" and left(service, leaves) and stored() is None
+         and not (world.dir / ACTIVE_NAME).exists())
+    world.active("rt-settled")
+    fresh = world.service(world.restart())
+    asked = len(world.google.refreshes)
+    settled = fresh.settle(fresh.stored(), live=True)
+    step("settle brings a confirmed record into service",
+         settled.result is Settle.OK and serves(fresh, "rt-settled")
+         and asked_since(asked) == [] and stored() == "rt-settled")
+    flow = world.attempt("rt-collected")
+    step("a collect recovers first, then connects the newer sign-in",
+         service.collect()["promoted"] and asked_since(asked) == ["rt-settled", "rt-collected"]
+         and acked(flow) and stored() == "rt-collected" and serves(service, "rt-collected"))
+    with locks.collect_lock(world.dir):
+        world.store.remove_active()
+    leaves = len(world.leaves)
+    step("a process whose sign-in is gone leaves service",
+         fresh.check() == "none" and left(fresh, leaves) and stored() is None)
+    world.active("rt-theirs", owner=other.owner)
+    theirs = service.stored()
+    asked = len(world.google.refreshes)
+    probed = service.probe(theirs)
+    step("another session's sign-in is named, and not probed",
+         probed == ("other_session", service.other_session(theirs))
+         and _fits(probed[1], texts.other_session_address) and asked_since(asked) == [])
+    settled = service.settle(theirs, live=True)
+    step("nor brought into service by settle",
+         settled.result is Settle.ERROR and _fits(settled.detail, texts.other_session_address)
+         and not serves(service, "rt-theirs") and world.raw("active")["refresh_token"] == "rt-theirs")
+    try:
+        world.call(mine)
+        said = None
+    except NotConnected as exc:
+        said = str(exc)
+    step("and a call over it is refused",
+         said is not None and _fits(said, texts.other_session_address)
+         and left(service, leaves + 1)
+         and asked_since(asked) == [])
+
+    # The setup tool, in each of its answers. `service` is the operator's
+    # session; what is stored meanwhile is stored by another process of it.
+    def setup_says(status: str | None, template: str, *, link: str = "none", session=None) -> bool:
+        """Setup answered `status` (None: no status at all) in a sentence of
+        `template`. `link` "none": no link was made. "handed over": one was
+        made at Casa and handed to it, the newest attempt waiting there, and
+        the answer carries Casa's reference to it, never the URL. "refused":
+        one was made, and Casa did not take it."""
+        made, handed = len(world.casa.mints), len(world.casa.broker.deposits)
+        out = (session or service).setup()
+        made, handed = len(world.casa.mints) - made, len(world.casa.broker.deposits) - handed
+        slot = service_module.AUTH_SLOT
+        if link == "handed over":
+            template = f"{template} {texts.link_instructions}" if template else texts.link_instructions
+            _slot, url, _label, _caption = world.casa.broker.deposits[-1]
+            state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("state", [""])
+            went = ((made, handed) == (1, 1) and url.startswith(AUTH_URI + "?")
+                    and [state_hash(one) for one in state] == world.casa.waiting()[:1]
+                    and isinstance(out[slot], str) and out[slot] not in ("", url)
+                    and out["redirect_uri"] == world.casa.redirect_uri)
+        else:
+            went = (made, handed) == (1 if link == "refused" else 0, 0) and out[slot] is None
+        return (out.get("status") == status and ("status" in out) is (status is not None)
+                and _fits(out["instructions"], template) and went)
+
+    def unchanged_by(answered: bool, files: dict) -> bool:
+        return answered and world.files() == files
+
+    asked, files = len(world.google.refreshes), world.files()
+    step("setup names another session's sign-in and hands over a link",
+         unchanged_by(setup_says("reauthorization_needed", texts.other_session_address,
+                                 link="handed over"), files)
+         and asked_since(asked) == [])
+    world.casa.broker.refuse = "slot_taken"
+    step("a link Casa refuses is not handed over",
+         unchanged_by(setup_says("link_not_handed_over",
+                                 f"{texts.setup_link_not_handed_over} {texts.other_session_address}",
+                                 link="refused"), files))
+    world.casa.broker.refuse = None
+    with locks.collect_lock(world.dir):
+        world.store.remove_active()
+    step("with nothing stored setup hands over a plain link",
+         setup_says(None, "", link="handed over") and stored() is None
+         and asked_since(asked) == [])
+    world.casa.close_route()
+    step("a closed callback route makes no link",
+         setup_says("unavailable", texts.setup_callback_closed))
+    world.casa.open_route()
+    with locks.collect_lock(world.dir), world.patched(service_module, "RECOVERY_WAIT_S", 0.05):
+        files = world.files()
+        step("setup makes no link while the lock is held elsewhere",
+             unchanged_by(setup_says("retry_later", texts.setup_check_busy), files))
+    world.stage("rt-waiting")
+    world.google.identity_down = True
+    step("nor while a finished sign-in is waiting",
+         setup_says("retry_later", texts.setup_waiting) and staged() and stored() is None
+         and not service.in_service)
+    world.google.identity_down = False
+    step("setup's check connects the waiting sign-in and setup says so",
+         setup_says("already_connected", texts.setup_already_connected)
+         and stored() == "rt-waiting" and not staged() and world.call(mine) == "rt-waiting")
+    world.google.unreachable("rt-waiting")
+    files = world.files()
+    step("a sign-in Google cannot be asked about gets no link",
+         unchanged_by(setup_says("retry_later", texts.setup_retryable), files)
+         and serves(service, "rt-waiting"))
+    world.google.unreachable("rt-waiting", down=False)
+    world.google.refused_clients.add(mine.client_id)
+    step("a refused client is a configuration error",
+         unchanged_by(setup_says("configuration_error", texts.setup_configuration), files)
+         and serves(service, "rt-waiting"))
+    world.google.refused_clients.clear()
+    world.google.grants["rt-waiting"].scopes = scopes[:-1]
+    # The stored record names every permission, so the sentence names none.
+    step("a refresh refused for its scopes gets a link for a new consent",
+         unchanged_by(setup_says("permissions_update_needed",
+                                 texts.setup_scope_refused.replace("{named}", ""),
+                                 link="handed over"), files)
+         and serves(service, "rt-waiting"))
+    world.active("rt-short", scopes=scopes[:-1])
+    step("a working sign-in that lacks a permission gets one too",
+         setup_says("permissions_update_needed", texts.setup_permissions, link="handed over")
+         and stored() == "rt-short" and world.call(mine) == "rt-short")
+    world.active("rt-unbuilt")
+    mine.on_activate = failing
+    files = world.files()
+    step("a sign-in that cannot be brought into service is unavailable",
+         unchanged_by(setup_says("unavailable", texts.setup_not_in_service), files)
+         and not service.in_service)
+    mine.on_activate = None
+    step("and is connected once it can",
+         setup_says("already_connected", texts.setup_already_connected)
+         and serves(service, "rt-unbuilt"))
+    world.google.kill("rt-unbuilt")
+    with world.interleave("lock", lambda: world.active("rt-meanwhile")):
+        step("a sign-in stored while setup decided on a link gets no link over it",
+             setup_says("already_connected", texts.setup_already_connected)
+             and stored() == "rt-meanwhile" and world.call(mine) == "rt-meanwhile")
+    world.google.kill("rt-meanwhile")
+    files, leaves = world.files(), len(world.leaves)
+    step("a sign-in Google calls dead gets a link and is kept",
+         unchanged_by(setup_says("reauthorization_needed", texts.setup_dead, link="handed over"),
+                      files)
+         and stored() == "rt-meanwhile" and len(world.leaves) == leaves)
+
     # The erases.
     mine = world.configure(operator.subject_email, operator.client_id)
     step("a sign-in to erase", world.connect("rt-last")["promoted"] and stored() == "rt-last")
@@ -263,7 +462,23 @@ def every_sign_in_path(world: SignInWorld) -> list[str]:
          world.erase()["erasure"] == "complete" and set(world.files()) == only_kept)
     step("a sign-in after the erase connects",
          world.connect("rt-after")["promoted"] and stored() == "rt-after")
-    step("and is erased again",
-         world.erase()["erasure"] == "complete" and set(world.files()) == only_kept)
+    serving = world.service()
+    start(serving.auth, world.cb)       # a link of this epoch, unused when the next erase comes
+    old_links, epoch = world.casa.waiting(), world.store.epoch()
+    eraser, leaves = world.restart(), len(world.leaves)
+    step("and is erased again by another process",
+         len(old_links) == 1 and world.erase(auth=eraser)["erasure"] == "complete"
+         and set(world.files()) == only_kept and world.store.epoch() == epoch + 1
+         and world.leaves[leaves:] == [eraser] and serves(serving, "rt-after"))
+    step("the process that was serving it leaves at its next call",
+         serving.check() == "none" and left(serving, leaves + 1)
+         and world.casa.waiting() == old_links)
+    step("the links from before the erases are discarded",
+         says(serving.collect(), texts.old_sign_in) and acked(old_links[0])
+         and world.casa.waiting() == [] and stored() is None)
+    step("setup after the erases hands over a link of the new epoch",
+         setup_says(None, "", link="handed over", session=serving)
+         and world.casa.minted[-1]["epoch"] == world.store.epoch() == epoch + 1
+         and stored() is None and not serving.in_service)
     assert auth_flow.collect_pass(world.auth, world.cb)["promoted"] is False
     return done
