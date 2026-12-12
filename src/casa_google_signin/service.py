@@ -122,7 +122,8 @@ class Service:
         self.auth = auth
         self.cb = cb
         # Run whenever this object takes the process out of service. The
-        # plugin's server drops there whatever it built from the grant.
+        # plugin's server drops there whatever it built from the grant. If
+        # it raises, `leave` logs that and goes on.
         self.on_leave = on_leave
 
     @property
@@ -131,10 +132,23 @@ class Service:
 
     def leave(self) -> None:
         """Take the process out of service: the grant first, then the
-        plugin's own runtime."""
+        plugin's own runtime.
+
+        A hook that fails is the plugin's failure, not a reason to stop
+        what left service: the recovery of this call, or an erase that has
+        raised the epoch and still has every file to delete. It is logged,
+        and the process is out of service all the same. Only what is not an
+        Exception (the process being stopped) goes through.
+        """
         self.auth.deactivate()
-        if self.on_leave is not None:
+        if self.on_leave is None:
+            return
+        try:
             self.on_leave()
+        except Exception as exc:
+            print(f"{self.auth.config.log_prefix}: the on_leave hook failed "
+                  f"({type(exc).__name__}: {exc}); the process is out of service all the same.",
+                  file=sys.stderr)
 
     # ── The check before every call ──────────────────────────────────────────
 

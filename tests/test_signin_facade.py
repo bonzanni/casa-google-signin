@@ -362,6 +362,69 @@ def test_the_leave_hook_runs_whenever_the_process_stops_serving(world):
     assert refusal(signin) == T.require_not_connected and left == [None, None]
 
 
+LEAVE_HOOK_FAILED = (f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed "
+                     "(KeyError: 'runtime'); the process is out of service all the same.\n")
+
+
+def failing_leave_hook(left: list):
+    """A plugin's `on_leave` that fails each time it runs: there is nothing
+    to drop, and it did not expect that."""
+    def drop_runtime():
+        left.append("left")
+        {}.pop("runtime")
+    return drop_runtime
+
+
+@pytest.mark.parametrize("tool", ["setup", "require"])
+def test_a_leave_hook_that_fails_does_not_keep_the_call_from_recovering(world, capsys, tool):
+    """This process serves a sign-in; another one erases it and connects a
+    new one. The next call here leaves service first, and the plugin's hook
+    raises. That is the plugin's failure and is logged; the same call goes
+    on to recover and is served on the new sign-in."""
+    world.active("rt-A")
+    left = []
+    signin = started(world, on_leave=failing_leave_hook(left))
+    signin.require()
+    assert started(world).erase(keep_sign_in=False)["erasure"] == "complete"
+    world.active("rt-B")
+    capsys.readouterr()
+
+    if tool == "setup":
+        assert signin.setup() == {
+            "auth_url": None, "status": "already_connected", "account": OP,
+            "instructions": T.setup_already_connected.format(account=OP)}
+    else:
+        assert signin.require() is None
+    assert left == ["left"]                               # once, for the one time it left
+    assert signin.auth.in_service and signin.auth.active_epoch == 1
+    assert served_with(world, signin) == "rt-B"
+    logged = capsys.readouterr().err
+    assert logged.count("on_leave") == 1 and LEAVE_HOOK_FAILED in logged
+
+
+@pytest.mark.parametrize("process", ["in-service", "not-in-service"])
+def test_a_leave_hook_that_fails_does_not_stop_a_full_erase(world, capsys, process):
+    """The erase has raised the epoch when it takes the process out of
+    service. Stopped there by the plugin's hook, it would leave the sign-in
+    file on disk and Casa without an answer."""
+    world.active("rt-A")
+    left = []
+    signin = started(world, on_leave=failing_leave_hook(left))
+    if process == "in-service":
+        signin.require()
+    (world.dir / "items.db").write_text("the plugin's own data")
+
+    assert signin.erase(keep_sign_in=False) == {"erasure": "complete", "report": T.erase_done}
+    assert set(world.files()) == {"collect.lock", EPOCH_NAME} and world.raw("epoch") == 1
+    assert left == ["left"] and not signin.auth.in_service
+    assert signin.auth.credentials is None
+    logged = capsys.readouterr().err
+    assert logged.count("on_leave") == 1 and LEAVE_HOOK_FAILED in logged
+    with collect_lock(world.dir) as free:
+        assert free
+    assert refusal(signin) == T.require_not_connected
+
+
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
     """Two servers on one data directory, as Casa runs them: both serve the
     stored sign-in, and both move to the one that replaces it."""

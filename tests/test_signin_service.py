@@ -1181,6 +1181,36 @@ def test_leave_without_a_hook_only_takes_the_grant_out(world):
     assert not service.in_service
 
 
+def test_leave_logs_a_hook_that_fails_and_returns(world, capsys):
+    """What leaves service goes on with its own work afterwards (a
+    recovery, an erase): a plugin's hook that raises must not end it."""
+    world.active("rt-A")
+
+    def failing():
+        raise RuntimeError("nothing to drop")
+    service = Service(world.auth, world.cb, on_leave=failing)
+    assert service.check() == "none" and service.in_service
+    capsys.readouterr()
+    assert service.leave() is None
+    assert not service.in_service and world.auth.credentials is None
+    assert capsys.readouterr().err == (
+        f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed (RuntimeError: nothing to drop); "
+        "the process is out of service all the same.\n")
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_leave_does_not_hold_back_a_stop_of_the_process(world, stop):
+    world.active("rt-A")
+
+    def stopping():
+        raise stop()
+    service = Service(world.auth, world.cb, on_leave=stopping)
+    assert service.check() == "none"
+    with pytest.raises(stop):
+        service.leave()
+    assert not service.in_service                         # the grant was out before the hook ran
+
+
 def test_the_collect_recovers_first_then_collects(world):
     """A process that was not in service: the stored sign-in comes into
     service, then the waiting link is collected and replaces it."""
