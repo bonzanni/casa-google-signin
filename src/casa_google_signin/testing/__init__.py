@@ -2,16 +2,26 @@
 
 Never imported at run time: a plugin's server imports nothing from here.
 
-`network_guard` keeps a test off the network, by one rule for every client
-(urlopen, requests, http.client, raw sockets): a destination on this machine
-(loopback, or a Unix socket) is allowed, any other is recorded and refused.
+What `network_guard` guarantees, and how:
 
-Google's token revoke endpoint gets special treatment because a revoke is the
-one call that does harm beyond the test: it ends every sign-in of the Google
-Cloud project the plugins share, so no code path may ever make it. A revoke
-is recorded and never sent, wherever it points, and the guard's `check()`
-fails on any revoke or any other attempt to leave this machine, also when the
-code under test swallowed the error.
+1. Nothing a test does leaves this machine. This is enforced at the socket,
+   for every client alike: a connection or name lookup for anything but this
+   machine (localhost, a loopback address, a Unix socket) is recorded and
+   refused. Proxy settings are cleared on entry, so no client is sent
+   through a proxy that would hide the real destination. This is the whole
+   protection against the real network.
+
+2. On top of that, the hooks on urlopen, requests and http.client recognise
+   a request to a revoke endpoint and record it as a revoke, wherever it
+   points, before anything is sent: an earlier and clearer error. Google's
+   revoke endpoint is the one call that does harm beyond a test (it ends
+   every sign-in of the Google Cloud project the plugins share). These hooks
+   are a convenience, not the guarantee that the library never revokes; that
+   is checked at the source, by a test that no library module holds a revoke
+   URL.
+
+The guard's `check()` fails on any recorded revoke or refused attempt, also
+when the code under test swallowed the error.
 """
 from __future__ import annotations
 
