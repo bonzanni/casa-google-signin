@@ -191,9 +191,12 @@ class Hooks:
 
     The work holds the plugin's own lock, the file `items.lock`, shared, for
     as long as it runs (`work`). The erase's outer context tries the same
-    lock once, exclusively, and never waits for it."""
+    lock once, exclusively, and never waits for it. The walk context waits
+    for a second lock file, `items.db.lock`, the lock on the plugin's own
+    files."""
 
     LOCK = "items.lock"
+    WALK_LOCK = "items.db.lock"
 
     def __init__(self):
         self.events: list[str] = []
@@ -206,19 +209,37 @@ class Hooks:
         self.events.append(f"{event}:{'locked' if held(self.world.dir) else 'unlocked'}")
 
     @contextmanager
-    def _own_lock(self, how: int):
-        """The plugin's own lock, tried once and never waited for. Yields
-        whether it was obtained; it is let go where the block ends."""
-        fd = os.open(self.world.dir / self.LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    def _own_lock(self, how: int, name: str = LOCK, *, wait: bool = False):
+        """A lock file of the plugin's own, on a descriptor of its own: tried
+        once, or waited for with `wait`. Yields whether it was obtained; it
+        is let go where the block ends."""
+        fd = os.open(self.world.dir / name, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
-                fcntl.flock(fd, how | fcntl.LOCK_NB)
+                fcntl.flock(fd, how if wait else how | fcntl.LOCK_NB)
                 obtained = True
             except BlockingIOError:
                 obtained = False
             yield obtained
         finally:
             os.close(fd)
+
+    def held_now(self) -> dict[str, bool]:
+        """Which of the three locks an erase takes is held at this moment,
+        as another session finds them: one attempt at each lock file, on
+        another thread, with descriptors of its own."""
+        found = {}
+
+        def ask():
+            with collect_lock(self.world.dir) as free:
+                found["sign-in"] = not free
+            for what, name in (("outer", self.LOCK), ("walk", self.WALK_LOCK)):
+                with self._own_lock(fcntl.LOCK_EX, name) as free:
+                    found[what] = not free
+        asker = threading.Thread(target=ask)
+        asker.start()
+        asker.join()
+        return found
 
     @contextmanager
     def work(self):
@@ -247,13 +268,14 @@ class Hooks:
         if self.fault and self.fault[0] == "walk":
             raise self.fault[1]
         try:
-            yield
+            with self._own_lock(fcntl.LOCK_EX, self.WALK_LOCK, wait=True):
+                yield
         finally:
             self._note("walk-out")
 
     def config(self):
         return dataclasses.replace(EXAMPLE_CONFIG, erase=EraseConfig(
-            extra_keep=frozenset({self.LOCK}), outer_context=self.outer,
+            extra_keep=frozenset({self.LOCK, self.WALK_LOCK}), outer_context=self.outer,
             outer_busy_text="an example import is running", walk_context=self.walk,
             report_note="The example items already sent are not affected."))
 
@@ -378,13 +400,43 @@ def test_the_order_is_the_sign_in_lock_the_plugins_context_then_the_walk_lock(ho
     assert not held(world.dir) and _lock_is_free(world)
 
 
+ALL_HELD = {"sign-in": True, "outer": True, "walk": True}
+ALL_FREE = {"sign-in": False, "outer": False, "walk": False}
+
+
+@KINDS
+def test_all_three_are_held_while_the_files_are_deleted_and_free_afterwards(hooked, monkeypatch,
+                                                                           keep_sign_in):
+    """Asked of the lock files at every deletion, as another session would
+    ask. The outer context let go before the walk would let the plugin's
+    work start and write into a directory that is being deleted; the walk
+    lock let go would let another process rewrite a file the walk is about
+    to delete. The erase would still answer "complete"."""
+    world = hooked.world
+    _populated(world)
+    seen = []
+    real = erasure._remove
+
+    def remove(path):
+        seen.append((path.name, hooked.held_now()))
+        real(path)
+    monkeypatch.setattr(erasure, "_remove", remove)
+    asked = []
+    result = world.erase(keep_sign_in, before_delete=lambda: asked.append(hooked.held_now()))
+    assert result["erasure"] == "complete"
+    assert asked == [ALL_HELD]
+    assert {name for name, _held in seen} >= {"items.db", "cache"}
+    assert [held_then for _name, held_then in seen] == [ALL_HELD] * len(seen)
+    assert hooked.held_now() == ALL_FREE and not held(world.dir)
+
+
 @KINDS
 def test_a_plugins_lock_files_are_never_deleted(hooked, keep_sign_in):
     world = hooked.world
     _populated(world)
     (world.dir / Hooks.LOCK).write_text("")
     assert world.erase(keep_sign_in)["erasure"] == "complete"
-    assert Hooks.LOCK in _names(world) and "items.db" not in _names(world)
+    assert {Hooks.LOCK, Hooks.WALK_LOCK} <= _names(world) and "items.db" not in _names(world)
 
 
 @KINDS
