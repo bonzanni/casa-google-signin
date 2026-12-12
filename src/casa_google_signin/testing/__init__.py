@@ -148,14 +148,14 @@ def network_guard() -> Iterator[NetworkGuard]:
     real_getaddrinfo = socket.getaddrinfo
     real_urlopen = urllib.request.urlopen
 
-    def urlopen(req, *args, **kwargs):
-        url = str(getattr(req, "full_url", req))
-        if is_revoke(url):
-            guard.revokes.append(url)
+    def urlopen(url, *args, **kwargs):           # urlopen's own signature
+        target = str(getattr(url, "full_url", url))
+        if is_revoke(target):
+            guard.revokes.append(target)
             return _Ok()
-        if not _on_this_machine(url):
-            refuse(url)
-        return real_urlopen(req, *args, **kwargs)  # a redirect still meets the socket guard
+        if not _on_this_machine(target):
+            refuse(target)
+        return real_urlopen(url, *args, **kwargs)  # a redirect still meets the socket guard
 
     def send(adapter, request, *args, **kwargs):
         if is_revoke(request.url):

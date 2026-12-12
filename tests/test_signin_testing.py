@@ -69,6 +69,28 @@ def test_a_server_on_this_machine_is_reachable_through_every_client(host):
     assert seen == ["GET /urlopen HTTP/1.1", "GET /requests HTTP/1.1", "GET /http-client HTTP/1.1"]
 
 
+@pytest.mark.parametrize("form", ["positional", "keyword"])
+def test_urlopen_takes_its_url_positionally_or_by_keyword(form):
+    """The wrapper keeps urlopen's own signature: `url` and `timeout` as the
+    caller passed them."""
+    def call(target, **kwargs):
+        if form == "keyword":
+            return urllib.request.urlopen(url=target, **kwargs)
+        return urllib.request.urlopen(target, **kwargs)
+
+    with _loopback_proxy(_LOCAL_OK) as (url, seen):
+        with network_guard() as guard:
+            with call(f"{url}/local", timeout=5) as answer:
+                assert answer.read() == b"local"
+            with call(urllib.request.Request(f"{url}/revoke", data=b"t=x")) as answer:
+                assert answer.status == 200
+            with pytest.raises(NetworkBlocked):
+                call("https://oauth2.googleapis.com/token", timeout=5)
+    assert seen == ["GET /local HTTP/1.1"]
+    assert guard.revokes == [f"{url}/revoke"]
+    assert guard.attempts == ["https://oauth2.googleapis.com/token"]
+
+
 def test_a_revoke_on_this_machine_through_urlopen_is_recorded_and_never_sent():
     with _loopback_proxy(_LOCAL_OK) as (url, seen):
         with network_guard() as guard:
