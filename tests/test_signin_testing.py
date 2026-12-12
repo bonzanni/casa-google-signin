@@ -51,14 +51,17 @@ def test_any_other_urlopen_is_refused_and_recorded():
 _LOCAL_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal"
 
 
-def test_a_server_on_this_machine_is_reachable_through_every_client():
-    """One rule: a destination on this machine is allowed, whatever the client."""
-    with _loopback_proxy(_LOCAL_OK) as (url, seen):
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2"])
+def test_a_server_on_this_machine_is_reachable_through_every_client(host):
+    """One rule: a destination on this machine (any loopback address) is
+    allowed, whatever the client."""
+    with _loopback_proxy(_LOCAL_OK, host=host) as (url, seen):
         with network_guard() as guard:
+            socket.getaddrinfo(host, 80)
             with urllib.request.urlopen(f"{url}/urlopen", timeout=5) as answer:
                 assert answer.read() == b"local"
             assert requests.get(f"{url}/requests", timeout=5).text == "local"
-            conn = http.client.HTTPConnection("127.0.0.1", int(url.rsplit(":", 1)[1]), timeout=5)
+            conn = http.client.HTTPConnection(host, int(url.rsplit(":", 1)[1]), timeout=5)
             conn.request("GET", "/http-client")
             assert conn.getresponse().read() == b"local"
             conn.close()
@@ -127,11 +130,14 @@ def test_a_request_to_another_host_through_requests_is_refused():
 
 @contextmanager
 def _loopback_proxy(answer=b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
-                           b"Connection: close\r\n\r\n"):
+                           b"Connection: close\r\n\r\n", host="127.0.0.1"):
     """An HTTP server on this machine: records each request line it receives
     and gives every one the same `answer`. As a proxy (the default answer,
     403) it never forwards anything."""
-    listener = socket.create_server(("127.0.0.1", 0))
+    try:
+        listener = socket.create_server((host, 0))
+    except OSError as exc:
+        pytest.skip(f"this platform cannot bind {host}: {exc}")
     stop, wake = socket.socketpair()
     seen = []
 
@@ -154,7 +160,7 @@ def _loopback_proxy(answer=b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}", seen
+        yield f"http://{host}:{listener.getsockname()[1]}", seen
     finally:
         wake.send(b"x")
         thread.join()

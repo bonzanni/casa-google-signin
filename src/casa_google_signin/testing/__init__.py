@@ -25,6 +25,7 @@ when the code under test swallowed the error.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 import urllib.parse
@@ -33,7 +34,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator
 
-LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 # Cleared while the guard runs, in any letter case (clients read them so),
 # so no HTTP client goes through a proxy.
@@ -45,10 +45,24 @@ def _proxy_names() -> list[str]:
     return [name for name in os.environ if name.lower() in PROXY_VARIABLES]
 
 
+def is_this_machine(host) -> bool:
+    """The one test of "this machine", for URLs, name lookups and sockets:
+    localhost, or an IP literal that is a loopback address (127.0.0.0/8, ::1).
+    (A Unix socket is this machine too; the socket check tests its family.)"""
+    if not isinstance(host, str):
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _on_this_machine(url) -> bool:
     """An http(s) URL whose host is this machine."""
     parts = urllib.parse.urlsplit(str(url))
-    return parts.scheme in ("http", "https") and parts.hostname in LOCAL_HOSTS
+    return parts.scheme in ("http", "https") and is_this_machine(parts.hostname)
 
 
 class NetworkBlocked(OSError):
@@ -159,7 +173,7 @@ def network_guard() -> Iterator[NetworkGuard]:
 
     def _local(sock, address) -> bool:
         return sock.family == socket.AF_UNIX or (
-            isinstance(address, tuple) and address[0] in LOCAL_HOSTS)
+            isinstance(address, tuple) and is_this_machine(address[0]))
 
     def connect(sock, address):
         if not _local(sock, address):
@@ -172,7 +186,7 @@ def network_guard() -> Iterator[NetworkGuard]:
         return real_connect_ex(sock, address)
 
     def getaddrinfo(host, *args, **kwargs):
-        if host is not None and host not in LOCAL_HOSTS:
+        if host is not None and not is_this_machine(host):
             refuse(host)
         return real_getaddrinfo(host, *args, **kwargs)
 
