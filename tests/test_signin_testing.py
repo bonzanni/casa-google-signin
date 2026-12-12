@@ -7,11 +7,14 @@ fixture, so a failing teardown can be observed instead of failing this test.
 """
 import http.client
 import os
+import select
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.request
+from contextlib import contextmanager
 
 import pytest
 import requests
@@ -74,11 +77,90 @@ def test_a_revoke_through_http_client_is_recorded_and_never_sent():
 
 def test_a_request_to_another_host_through_requests_is_refused():
     with network_guard() as guard:
-        with pytest.raises(requests.exceptions.ConnectionError):
+        with pytest.raises(NetworkBlocked):
             requests.get("https://www.googleapis.com/oauth2/v3/userinfo", timeout=1)
-    assert guard.attempts, "the refused lookup or connection is recorded"
+    assert guard.attempts == ["https://www.googleapis.com/oauth2/v3/userinfo"]
     with pytest.raises(AssertionError):
         guard.check()
+
+
+@contextmanager
+def _loopback_proxy():
+    """An HTTP proxy on this machine: records each request line it receives
+    and answers 403, so nothing is ever forwarded."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop, wake = socket.socketpair()
+    seen = []
+
+    def serve():
+        while True:
+            ready, _, _ = select.select([listener, stop], [], [])
+            if stop in ready:
+                return
+            conn, _ = listener.accept()
+            with conn:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                seen.append(data.split(b"\r\n", 1)[0].decode())
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
+                             b"Connection: close\r\n\r\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}", seen
+    finally:
+        wake.send(b"x")
+        thread.join()
+        for sock in (listener, stop, wake):
+            sock.close()
+
+
+@pytest.fixture
+def https_proxy(monkeypatch):
+    """HTTPS_PROXY points at a loopback proxy; the socket guard alone would
+    see only a permitted local connection."""
+    for name in ("NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy", "https_proxy",
+                 "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    with _loopback_proxy() as (url, seen):
+        monkeypatch.setenv("HTTPS_PROXY", url)
+        yield url, seen
+
+
+def test_a_request_to_google_through_a_loopback_proxy_is_refused_before_it_is_sent(https_proxy):
+    from google.auth.transport.requests import Request
+
+    _, seen = https_proxy
+    with network_guard() as guard:
+        with pytest.raises(NetworkBlocked):
+            Request()("https://oauth2.googleapis.com/token", method="POST",
+                      body=b"grant_type=refresh_token", timeout=5)
+    assert seen == [], "the proxy was asked to reach Google"
+    assert guard.attempts == ["https://oauth2.googleapis.com/token"]
+    assert guard.revokes == []
+
+
+def test_a_revoke_through_a_loopback_proxy_is_recorded_and_never_sent(https_proxy):
+    _, seen = https_proxy
+    with network_guard() as guard:
+        with pytest.raises(NetworkBlocked):
+            requests.post("https://oauth2.googleapis.com/revoke", data={"token": "x"}, timeout=5)
+    assert seen == []
+    assert guard.revokes == ["https://oauth2.googleapis.com/revoke"]
+    assert guard.attempts == []
+
+
+def test_a_request_to_this_machine_through_requests_still_goes_through(https_proxy):
+    url, seen = https_proxy
+    with network_guard() as guard:
+        assert requests.get(f"{url}/local", timeout=5).status_code == 403
+    assert seen == ["GET /local HTTP/1.1"]
+    guard.check()
 
 
 def test_a_name_lookup_for_another_host_is_refused():

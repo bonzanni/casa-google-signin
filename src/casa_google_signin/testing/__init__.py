@@ -66,8 +66,11 @@ def network_guard() -> Iterator[NetworkGuard]:
 
     - `urllib.request.urlopen`: a revoke is recorded and answered 200; any
       other request is recorded and refused.
-    - `requests` (the transport google-auth refreshes through) and
-      `http.client`: a revoke is recorded and refused before anything is sent.
+    - `requests` (the transport google-auth refreshes through): a revoke is
+      recorded as one, and a request for any host but this machine is
+      recorded and refused, both before anything is sent, also when a proxy
+      would carry it.
+    - `http.client`: a revoke is recorded and refused before anything is sent.
     - Sockets: a connection or name lookup for anything but this machine is
       recorded and refused. Unix sockets and loopback stay usable, because
       Casa's broker is a Unix socket and the MCP tests run local servers.
@@ -105,6 +108,10 @@ def network_guard() -> Iterator[NetworkGuard]:
     def send(adapter, request, *args, **kwargs):
         if is_revoke(request.url):
             refuse_revoke(request.url)
+        # The destination, not the socket: through a proxy on this machine
+        # (HTTPS_PROXY) the socket guard sees only the local proxy address.
+        if urllib.parse.urlsplit(request.url).hostname not in LOCAL_HOSTS:
+            refuse(request.url)
         return real_send(adapter, request, *args, **kwargs)
 
     def putrequest(conn, method, url, *args, **kwargs):
