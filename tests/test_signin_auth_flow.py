@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from casa_google_signin import auth as auth_module
 from casa_google_signin import auth_flow, records
 from casa_google_signin.auth_flow import (STAGE_VERIFY_LIMIT_S, collect_pass, parse_callback_query,
                                           reconcile_stage, recover, start)
@@ -1179,6 +1180,39 @@ def test_a_retryable_exchange_ends_the_pass_and_leaves_the_stage_alone(signin_wo
     assert out["messages"][0].startswith("Temporary problem completing authorization (")
     assert codes(world) == [f"code-{newer}"] and world.casa.acked == []
     assert world.files()[STAGED_NAME] == before and hidden in before.decode()
+
+
+@pytest.mark.parametrize("answer", [
+    (200, b'["invalid_grant"]'), (200, b"<html>invalid_grant</html>"), (204, b""),
+    (302, b'{"error": "invalid_grant"}'), (400, b"{}"), (404, b"<html>invalid_grant</html>"),
+    (502, b'{"error": "invalid_grant"}'), None,
+], ids=["200-json-list", "200-html", "204", "302-invalid_grant", "400-no-code", "404-html",
+        "502-invalid_grant", "no-answer"])
+def test_an_exchange_answer_that_settles_nothing_keeps_the_attempt_and_promotes_nothing(
+        signin_world, serve, monkeypatch, answer):
+    """The newer sign-in's code may still be good, so the attempt is not
+    acked, and the older sign-in is not connected in its place: the pass
+    ends there, as it does for every attempt it cannot decide yet. The kept
+    code exchanges on a later pass."""
+    world = signin_world
+    older = world.attempt("rt-older")
+    newer = world.attempt("rt-newer")
+    endpoint, asked = serve(answer)
+    with monkeypatch.context() as patch:
+        patch.setattr(auth_module, "TOKEN_URI", endpoint)
+        out = world.collect()
+    assert out["status"] == "retry_later" and out["promoted"] is False
+    assert len(out["messages"]) == 1
+    assert out["messages"][0].startswith("Temporary problem completing authorization (")
+    assert [form["code"] for _method, _path, form in asked] == [f"code-{newer}"]
+    assert world.casa.acked == [] and set(world.files()) == {"collect.lock"}
+    assert not world.auth.in_service and codes(world) == []
+
+    world.casa.claim(newer)                                  # Casa saw the result picked up
+    out = world.collect()                                    # Google's token endpoint answers again
+    assert out["promoted"] and out["messages"] == [CONNECTED, T.superseded]
+    assert world.store.load_active().refresh_token == "rt-newer"
+    assert codes(world) == [f"code-{newer}"] and world.casa.acked == [newer, older]
 
 
 def test_of_two_finished_sign_ins_only_the_newer_is_exchanged(signin_world):

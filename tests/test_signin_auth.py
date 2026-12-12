@@ -13,12 +13,14 @@ session, and each fails silently when it is wrong:
   activation returned.
 
 The tests run the real `GoogleAuth` and `TokenStore`; Google's account side is
-`FakeGoogleAccounts`, which answers at google-auth's own boundary.
+`FakeGoogleAccounts`, which answers at google-auth's own boundary. The rule
+for what the token endpoint answered is tested as one table, and then row by
+row through the library's real HTTP clients, against a server on this
+machine.
 """
-import http.server
 import io
 import json
-import threading
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -652,24 +654,44 @@ _REFRESH_ERROR = {"dead": RefreshTerminal, "retryable": RefreshRetryable,
 _ONLY_A_200_REFRESHES = {"201-tokens": "retryable"}
 
 
+@pytest.fixture
+def token_endpoint(serve, monkeypatch):
+    """`token_endpoint(answer, ...)`: from now on the token endpoint is an
+    HTTP server on this machine that gives these answers (see `serve`), so
+    the library's real HTTP clients run against it. Returns the list of
+    what it was asked. google-auth's waits between its own retries are
+    skipped."""
+    monkeypatch.setattr(_exponential_backoff.time, "sleep", lambda _seconds: None)
+
+    def start(*answers, **options) -> list:
+        url, asked = serve(*answers, **options)
+        monkeypatch.setattr(auth_module, "TOKEN_URI", url)
+        return asked
+    return start
+
+
+def test_the_token_endpoint_is_googles():
+    assert auth_module.TOKEN_URI == "https://oauth2.googleapis.com/token"
+
+
 @pytest.mark.parametrize("owned", [True, False], ids=["owned", "not-owned"])
 @pytest.mark.parametrize("name, answer, refresh", [(row[0], row[1], row[3]) for row in TOKEN_ANSWERS],
                          ids=[row[0] for row in TOKEN_ANSWERS])
-def test_a_refresh_is_judged_by_the_token_endpoints_answer_alone(signin_world, answering, name,
+def test_a_refresh_is_judged_by_the_token_endpoints_answer_alone(signin_world, token_endpoint, name,
                                                                 answer, refresh, owned):
-    """Every row of the rule, through google-auth: only the dead class
-    removes the stored sign-in, and a record this session does not own is
-    never sent to Google at all."""
+    """Every row of the rule, through google-auth and over real HTTP: only
+    the dead class removes the stored sign-in, and a record this session
+    does not own is never sent to Google at all."""
     world = signin_world
     world.active("rt-1", owner=None if owned else Owner(OP, "client-other"))
     before = world.files()
-    endpoint = answering(answer)
+    asked = token_endpoint(answer)
     expected = _ONLY_A_200_REFRESHES.get(name, refresh)
     loaded = _load(world)
     if not owned:
-        assert loaded is False and endpoint.requests == 0 and world.files() == before
+        assert loaded is False and asked == [] and world.files() == before
         return
-    assert endpoint.requests >= 1
+    assert len(asked) >= 1 and asked[0][2]["refresh_token"] == "rt-1"
     if expected == "success":
         assert loaded is True and world.auth.in_service and world.files() == before
         world.auth.probe_refresh("rt-1", SCOPES)
@@ -721,64 +743,29 @@ def test_the_last_answer_of_a_refresh_decides(signin_world, answering, answers, 
     assert type(caught.value) is kind and endpoint.requests == asked
 
 
-@pytest.fixture
-def serve():
-    """`serve(status, body, location=None, host=...)`: an HTTP server on
-    this machine that gives that one answer to every request. Returns its
-    URL and the list of (method, path) it was asked."""
-    servers = []
-
-    def start(status, body=b"", location=None, host="127.0.0.1"):
-        asked = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def answer(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                asked.append((self.command, self.path))
-                self.send_response(status)
-                if location:
-                    self.send_header("Location", location)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            do_GET = do_POST = answer
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        servers.append(server)
-        return f"http://{host}:{server.server_address[1]}/token", asked
-    yield start
-    for server in servers:
-        server.shutdown()
-        server.server_close()
-
-
-@pytest.mark.parametrize("redirected", [False, True], ids=["refused-by-the-endpoint", "redirected-to-a-refusal"])
-def test_a_refresh_does_not_follow_a_redirect_from_the_token_endpoint(signin_world, serve, monkeypatch,
-                                                                      redirected):
-    """Over real HTTP. A refusal by the token endpoint removes the sign-in.
-    A redirect to a host that would refuse it does not: that host's answer
-    would not be the token endpoint's, and it is never asked."""
+@pytest.mark.parametrize("status", [None, 301, 302, 303, 307, 308],
+                         ids=["refused-by-the-endpoint", "301-to-a-refusal", "302-to-a-refusal",
+                              "303-to-a-refusal", "307-to-a-refusal", "308-to-a-refusal"])
+def test_a_refresh_does_not_follow_a_redirect_from_the_token_endpoint(signin_world, serve,
+                                                                      token_endpoint, status):
+    """A refusal by the token endpoint removes the sign-in. A redirect to a
+    host that would refuse it does not: that host's answer would not be the
+    token endpoint's, and it is never asked."""
     world = signin_world
     world.active("rt-1")
     before = world.files()
-    refusing, refusing_asked = serve(400, _GRANT_REFUSED, host="localhost" if redirected else "127.0.0.1")
-    endpoint, endpoint_asked = serve(302, _GRANT_REFUSED, location=refusing) if redirected else (
-        refusing, refusing_asked)
-    monkeypatch.setattr(auth_module, "TOKEN_URI", endpoint)
-    assert _load(world) is False
-    assert endpoint_asked == [("POST", "/token")]
-    if not redirected:
-        assert ACTIVE_NAME not in world.files()
+    if status is None:
+        asked = token_endpoint((400, _GRANT_REFUSED))
+        assert _load(world) is False
+        assert len(asked) == 1 and ACTIVE_NAME not in world.files()
         return
-    assert refusing_asked == [] and world.files() == before
+    elsewhere, elsewhere_asked = serve((400, _GRANT_REFUSED), host="localhost")
+    asked = token_endpoint((status, _GRANT_REFUSED, elsewhere))
+    assert _load(world) is False
+    assert world.files() == before
     with pytest.raises(RefreshRetryable):
         world.auth.probe_refresh("rt-1", SCOPES)
-    assert refusing_asked == []
+    assert [call[:2] for call in asked] == [("POST", "/token")] * 2 and elsewhere_asked == []
 
 
 def _refresh_raising(monkeypatch, exc):
@@ -1118,120 +1105,81 @@ def test_the_authorization_url_never_asks_for_earlier_grants_to_be_included(auth
 
 # ── The code exchange ────────────────────────────────────────────────────────
 
-def _http_error(status, body=b'{"error":"invalid_grant"}'):
-    return urllib.error.HTTPError("https://oauth2.googleapis.com/token", status, "err", {},
-                                  io.BytesIO(body))
-
-
-def _ok_body(**changes):
-    payload = {"access_token": "at-123", "refresh_token": "rt-new", "expires_in": 3600,
-               "token_type": "Bearer", **changes}
-    return io.BytesIO(json.dumps({k: v for k, v in payload.items() if v is not None}).encode())
-
-
-@pytest.fixture
-def token_endpoint(monkeypatch):
-    stub = MagicMock()
-    monkeypatch.setattr(urllib.request, "urlopen", stub)
-    return stub
+_EXCHANGE_ERROR = {"dead": ExchangeTerminal, "terminal": ExchangeTerminal,
+                   "retryable": ExchangeRetryable,
+                   "scope": ExchangeConfigError, "configuration": ExchangeConfigError}
 
 
 def test_an_exchange_posts_the_code_and_returns_the_answer(auth, token_endpoint):
-    token_endpoint.return_value = _ok_body(refresh_token="rt-persisted", scope="openid")
-    assert auth.exchange_code("code-1", REDIRECT) == {
-        "access_token": "at-123", "refresh_token": "rt-persisted", "expires_in": 3600,
-        "token_type": "Bearer", "scope": "openid"}
-    request = token_endpoint.call_args[0][0]
-    assert request.full_url == "https://oauth2.googleapis.com/token" and request.get_method() == "POST"
-    assert dict(urllib.parse.parse_qsl(request.data.decode())) == {
+    answer = {"access_token": "at-123", "refresh_token": "rt-persisted", "expires_in": 3600,
+              "token_type": "Bearer", "scope": "openid"}
+    asked = token_endpoint((200, _body(**answer)))
+    assert auth.exchange_code("code-1", REDIRECT) == answer
+    assert asked == [("POST", "/token", {
         "code": "code-1", "client_id": CLIENT, "client_secret": "client-secret",
-        "redirect_uri": REDIRECT, "grant_type": "authorization_code"}
+        "redirect_uri": REDIRECT, "grant_type": "authorization_code"})]
 
 
-def test_an_exchange_writes_nothing_and_puts_nothing_in_service(auth, token_endpoint, tmp_path):
-    token_endpoint.return_value = _ok_body()
-    auth.exchange_code("code-1", REDIRECT)
+@pytest.mark.parametrize("answer, exchange", [(row[1], row[2]) for row in TOKEN_ANSWERS],
+                         ids=[row[0] for row in TOKEN_ANSWERS])
+def test_an_exchange_is_judged_by_the_token_endpoints_answer_alone(auth, token_endpoint, tmp_path,
+                                                                  answer, exchange):
+    """Every row of the rule, over real HTTP. The code is given up only on
+    the dead and the terminal class; whatever the answer, the exchange asks
+    once, writes nothing and puts nothing in service."""
+    asked = token_endpoint(answer)
+    if exchange == "success":
+        token = auth.exchange_code("code-1", REDIRECT)
+        assert token["refresh_token"] == "rt-new" and token["access_token"] == "at-1"
+    else:
+        with pytest.raises(_EXCHANGE_ERROR[exchange]) as caught:
+            auth.exchange_code("code-1", REDIRECT)
+        assert type(caught.value) is _EXCHANGE_ERROR[exchange]
+        assert "at-1" not in str(caught.value) and "rt-new" not in str(caught.value)
+    assert len(asked) == 1
     assert list(tmp_path.iterdir()) == [] and not auth.in_service
 
 
-@pytest.mark.parametrize("code", ["invalid_grant", "invalid_token", " Invalid_Grant "])
-def test_a_dead_code_is_terminal(auth, token_endpoint, code):
-    """The one case in which the attempt may be acked and thrown away."""
-    token_endpoint.side_effect = _http_error(
-        400, json.dumps({"error": code, "error_description": "Bad Request"}).encode())
-    with pytest.raises(ExchangeTerminal) as caught:
-        auth.exchange_code("code-1", REDIRECT)
-    assert "Bad Request" in str(caught.value)       # one read gave the code and the detail
-
-
-@pytest.mark.parametrize("status, body", [
-    (401, b'{"error": "invalid_client", "error_description": "The OAuth client was not found."}'),
-    (400, b'{"error": "unauthorized_client"}'), (400, b'{"error": "invalid_request"}'),
-    (400, b'{"error": "redirect_uri_mismatch"}'), (400, b'{"error": "some_future_code"}'),
-    (400, b"<html>nope</html>"), (400, b"[]"), (400, b"{}"), (400, b'{"error": 17}'),
-    (403, b""),
-])
-def test_a_refusal_that_does_not_name_the_grant_is_a_configuration_error(auth, token_endpoint,
-                                                                         status, body):
-    """The code is untouched and would exchange once the client is right:
-    neither terminal (which acks it) nor retryable (waiting changes nothing)."""
-    token_endpoint.side_effect = _http_error(status, body)
-    with pytest.raises(ExchangeConfigError) as caught:
-        auth.exchange_code("code-1", REDIRECT)
-    assert not isinstance(caught.value, (ExchangeTerminal, ExchangeRetryable))
-
-
-@pytest.mark.parametrize("status", [429, 500, 503])
-def test_a_busy_or_failing_token_endpoint_is_retryable(auth, token_endpoint, status):
-    token_endpoint.side_effect = _http_error(status)
+@pytest.mark.parametrize("elsewhere_answer", [(400, _GRANT_REFUSED), (200, _TOKENS)],
+                         ids=["to-a-refusal", "to-tokens"])
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_an_exchange_does_not_follow_a_redirect_from_the_token_endpoint(auth, serve, token_endpoint,
+                                                                        status, elsewhere_answer):
+    """Whatever the host a redirect points at would answer, it is not the
+    token endpoint's answer: the code is kept, and that host is never
+    asked."""
+    elsewhere, elsewhere_asked = serve(elsewhere_answer, host="localhost")
+    asked = token_endpoint((status, _GRANT_REFUSED, elsewhere))
     with pytest.raises(ExchangeRetryable):
         auth.exchange_code("code-1", REDIRECT)
+    assert [call[:2] for call in asked] == [("POST", "/token")] and elsewhere_asked == []
 
 
-# The code exchange is judged by the same rule as a refresh: only a 4xx
-# answer whose body parses as an object naming the grant spends the code.
-EXCHANGE_ANSWERS = [
-    ("400-invalid_grant", 400, _GRANT_REFUSED, ExchangeTerminal),
-    ("401-invalid_grant", 401, _GRANT_REFUSED, ExchangeTerminal),
-    ("502-invalid_grant", 502, _GRANT_REFUSED, ExchangeRetryable),
-    ("500-invalid_grant", 500, _GRANT_REFUSED, ExchangeRetryable),
-    ("503-invalid_grant", 503, _GRANT_REFUSED, ExchangeRetryable),
-    ("429-invalid_grant", 429, _GRANT_REFUSED, ExchangeRetryable),
-    ("307-invalid_grant", 307, _GRANT_REFUSED, ExchangeConfigError),
-    ("400-invalid_client", 400, b'{"error": "invalid_client"}', ExchangeConfigError),
-    ("400-json-list", 400, b'["invalid_grant"]', ExchangeConfigError),
-    ("400-json-string", 400, b'"invalid_grant"', ExchangeConfigError),
-    ("400-plain-text", 400, b"invalid_grant: upstream response could not be verified",
-     ExchangeConfigError),
-]
+def test_no_connection_to_the_token_endpoint_is_retryable(auth, monkeypatch):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        port = taken.getsockname()[1]                    # free again once closed: nothing listens
+    monkeypatch.setattr(auth_module, "TOKEN_URI", f"http://127.0.0.1:{port}/token")
+    with pytest.raises(ExchangeRetryable) as caught:
+        auth.exchange_code("code-1", REDIRECT)
+    assert str(caught.value).startswith("Token exchange transport failure: ")
 
 
-@pytest.mark.parametrize("status, body, kind", [row[1:] for row in EXCHANGE_ANSWERS],
-                         ids=[row[0] for row in EXCHANGE_ANSWERS])
-def test_only_a_definite_refusal_of_the_code_spends_it(auth, token_endpoint, status, body, kind):
-    token_endpoint.side_effect = _http_error(status, body)
+@pytest.mark.parametrize("answer, kind, text", [
+    ((400, _GRANT_REFUSED), ExchangeTerminal, "Token exchange failed (400): invalid_grant — Bad Request"),
+    ((200, _body(access_token="at-1")), ExchangeTerminal,
+     "Token exchange failed (200): no usable refresh_token"),
+    ((401, _body(error="invalid_client", error_description="Unauthorized")), ExchangeConfigError,
+     "Token exchange refused this OAuth client (401): invalid_client — Unauthorized"),
+    ((503, b"<html>busy</html>"), ExchangeRetryable, "Token exchange retryable (503): unparseable body"),
+    ((400, b"{}"), ExchangeRetryable, "Token exchange retryable (400): unknown — "),
+], ids=["dead", "terminal", "configuration", "retryable", "retryable-without-a-code"])
+def test_an_exchange_failure_says_what_the_token_endpoint_answered(auth, token_endpoint, answer,
+                                                                  kind, text):
+    token_endpoint(answer)
     with pytest.raises(kind) as caught:
         auth.exchange_code("code-1", REDIRECT)
-    assert type(caught.value) is kind
-
-
-def test_no_connection_to_the_token_endpoint_is_retryable(auth, token_endpoint):
-    token_endpoint.side_effect = urllib.error.URLError("timed out")
-    with pytest.raises(ExchangeRetryable):
-        auth.exchange_code("code-1", REDIRECT)
-
-
-@pytest.mark.parametrize("body", [
-    io.BytesIO(b"<html>not json</html>"), io.BytesIO(b"[]"),
-    _ok_body(refresh_token=None), _ok_body(access_token=None),
-    _ok_body(refresh_token=""), _ok_body(refresh_token="  "), _ok_body(refresh_token=5),
-], ids=["not-json", "not-an-object", "no-refresh-token", "no-access-token", "empty-refresh-token",
-        "blank-refresh-token", "refresh-token-not-text"])
-def test_a_2xx_answer_without_usable_tokens_is_terminal(auth, token_endpoint, body):
-    """The code is spent and there is no grant to keep."""
-    token_endpoint.return_value = body
-    with pytest.raises(ExchangeTerminal):
-        auth.exchange_code("code-1", REDIRECT)
+    assert str(caught.value) == text
 
 
 def test_the_fake_token_endpoint_answers_each_code_once(signin_world):

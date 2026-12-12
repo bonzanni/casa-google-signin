@@ -19,6 +19,7 @@ caller holds the sign-in lock.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -77,6 +78,13 @@ def _json_object(body) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _missing(asked: str, said: dict) -> list[str]:
+    """The fields a usable answer to `asked` must hold that `said` lacks:
+    each has to be a string that is not blank."""
+    return [field for field in _NEEDED[asked]
+            if not (isinstance(said.get(field), str) and said[field].strip())]
+
+
 def classify_token_answer(asked: str, answer) -> str:
     """The class of the token endpoint's final answer to an `EXCHANGE` or a
     `REFRESH`. `answer` is (HTTP status, body) as the endpoint itself sent
@@ -117,7 +125,7 @@ def classify_token_answer(asked: str, answer) -> str:
     if 200 <= status < 300:
         if said is None:
             return RETRYABLE
-        if all(isinstance(said.get(field), str) and said[field].strip() for field in _NEEDED[asked]):
+        if not _missing(asked, said):
             return SUCCESS
         return TERMINAL if asked == EXCHANGE else RETRYABLE
     if status == 429 or not 400 <= status < 500:
@@ -130,18 +138,6 @@ def classify_token_answer(asked: str, answer) -> str:
     if code == "invalid_scope":
         return SCOPE
     return CONFIGURATION
-
-
-def _server_side(status: int | None) -> bool:
-    """An answer that says nothing about the grant: the endpoint was busy or
-    failing, whatever its body says."""
-    return status is not None and (status == 429 or status >= 500)
-
-
-def _grant_refused(status: int | None, code: str) -> bool:
-    """Google's definite refusal of the grant itself: a 4xx answer whose
-    error code names the grant. The only answer that removes anything."""
-    return status is not None and 400 <= status < 500 and code in _CREDENTIAL_DEAD_CODES
 
 
 class _TokenEndpoint:
@@ -169,17 +165,28 @@ class _TokenEndpoint:
 _REFRESH_ERRORS = {DEAD: RefreshTerminal, SCOPE: RefreshScopeError, CONFIGURATION: RefreshConfigError}
 
 
-def _answer_detail(answer) -> str:
+def _answer_detail(asked: str, answer) -> str:
     """What a token endpoint answer says went wrong, for a log line or a
-    person: the error code and description of a body that names them. Never
-    the body itself: a 2xx answer holds tokens."""
+    person: the error code and description of a body that names them, or
+    the fields a 2xx answer lacks. Never the body itself: a 2xx answer
+    holds tokens."""
     status, body = answer
     said = _json_object(body)
     if said is None:
         return "unparseable body"
     if 200 <= status < 300:
-        return "no usable token"
+        return "no usable " + ", ".join(_missing(asked, said))
     return f"{said.get('error', 'unknown')} — {said.get('error_description', '')}"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib answers a 301, 302 or 303 to a POST by asking the address it
+    names with a GET. Not for the token endpoint: an answer from anywhere
+    else is not its answer. With no request to go on with, urllib raises
+    the 3xx as the HTTPError it is, and the other address is never asked."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def owner_of(auth) -> Owner:
@@ -193,15 +200,6 @@ def missing_scopes(wanted, granted) -> list[str]:
     """Every scope of `wanted` that `granted` lacks, in `wanted`'s order. A
     grant may carry more than was asked for; extras never count."""
     return [scope for scope in wanted if scope not in granted]
-
-
-def _error_code(body) -> str:
-    """The OAuth2 error code of an answer body parsed as JSON, or "": only
-    an object's `error` field names one."""
-    if not isinstance(body, dict):
-        return ""
-    code = body.get("error")
-    return code.strip().lower() if isinstance(code, str) else ""
 
 
 class GoogleAuth:
@@ -524,11 +522,14 @@ class GoogleAuth:
             credentials.token = None
         if answer is None:
             text = "no answer from the token endpoint" + (f" ({failure})" if failure else "")
+        elif kind == SUCCESS:
+            # A usable answer that google-auth still raised on (it takes a
+            # 200 only, and expects `expires_in` to be a number) is not a
+            # refreshed grant: retryable, like every answer that settles
+            # nothing. What google-auth says about it may quote the tokens.
+            text = f"the token endpoint's answer ({answer[0]}) could not be taken as a refreshed grant"
         else:
-            text = f"the token endpoint answered {answer[0]}: {_answer_detail(answer)}"
-        # A usable answer that google-auth still raised on is not a refreshed
-        # grant (it takes a 200 only, and expects `expires_in` to be a
-        # number): retryable, like every answer that settles nothing.
+            text = f"the token endpoint answered {answer[0]}: {_answer_detail(REFRESH, answer)}"
         raise _REFRESH_ERRORS.get(kind, RefreshRetryable)(text) from failure
 
     def refresh_and_verify(self, refresh_token: str) -> str:
@@ -578,8 +579,9 @@ class GoogleAuth:
     def exchange_code(self, code: str, redirect_uri: str) -> dict:
         """Exchange an authorization code for tokens. Writes nothing and
         changes nothing in service. Raises ExchangeTerminal (the code is
-        dead), ExchangeConfigError (the client or the request was refused)
-        or ExchangeRetryable."""
+        dead or spent), ExchangeConfigError (the client or the request was
+        refused) or ExchangeRetryable, and which one is decided by the token
+        endpoint's answer alone (`classify_token_answer`)."""
         body = urllib.parse.urlencode({
             "code": code,
             "client_id": self._client_id,
@@ -589,47 +591,29 @@ class GoogleAuth:
         }).encode()
         request = urllib.request.Request(TOKEN_URI, data=body, method="POST")
         request.add_header("Content-Type", "application/x-www-form-urlencoded")
+        # An opener of its own, because `urlopen` cannot be told to leave a
+        # redirect alone.
+        opener = urllib.request.build_opener(_NoRedirects)
+        answer = None
         try:
-            with urllib.request.urlopen(request) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            error, detail = _error_report(exc)
-            if _server_side(exc.code):
-                raise ExchangeRetryable(f"Token exchange retryable ({exc.code}): {detail}")
-            # Not every refusal means the code is dead. After a rotated
-            # client secret Google answers `invalid_client`, and with a wrong
-            # redirect URI `redirect_uri_mismatch`: the code is still good.
-            # Only a 4xx answer that names the grant is terminal; a refusal
-            # that cannot be classified stays on the configuration side.
-            if _grant_refused(exc.code, error):
-                raise ExchangeTerminal(f"Token exchange failed ({exc.code}): {detail}")
-            raise ExchangeConfigError(
-                f"Token exchange refused this OAuth client ({exc.code}): {detail}")
-        except urllib.error.URLError as exc:
-            raise ExchangeRetryable(f"Token exchange transport failure: {exc}")
-        try:
-            token_data = json.loads(raw)
-        except ValueError:
-            raise ExchangeTerminal("Token endpoint returned a 2xx whose body is not JSON.")
-        if not isinstance(token_data, dict):
-            raise ExchangeTerminal("Token endpoint returned a non-object body.")
-        for field in ("refresh_token", "access_token"):
-            value = token_data.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise ExchangeTerminal(f"Token response is missing {field}.")
-        return token_data
-
-
-def _error_report(exc: urllib.error.HTTPError) -> tuple[str, str]:
-    """(OAuth2 error code, detail for a person) from one read of the body:
-    reading drains the stream, so a second reader would see an empty body.
-    The code is "" when the body cannot supply one, which the caller treats
-    as unclassified, not as a dead grant."""
-    try:
-        parsed = json.loads(exc.read().decode())
-    except Exception:
-        return "", "unparseable error body"
-    if not isinstance(parsed, dict):
-        return "", "unparseable error body"
-    detail = f"{parsed.get('error', 'unknown')} — {parsed.get('error_description', '')}"
-    return _error_code(parsed), detail
+            try:
+                with opener.open(request) as response:
+                    answer = (response.status, response.read())
+            except urllib.error.HTTPError as exc:       # every status that is not 2xx
+                answer = (exc.code, exc.read())
+        except (OSError, http.client.HTTPException) as exc:
+            # No answer: no connection, a timeout, a connection cut before
+            # the answer was complete.
+            raise ExchangeRetryable(f"Token exchange transport failure: {exc}") from exc
+        kind = classify_token_answer(EXCHANGE, answer)
+        if kind == SUCCESS:
+            return _json_object(answer[1])
+        said = f"({answer[0]}): {_answer_detail(EXCHANGE, answer)}"
+        if kind in (DEAD, TERMINAL):
+            raise ExchangeTerminal(f"Token exchange failed {said}")
+        if kind == RETRYABLE:
+            raise ExchangeRetryable(f"Token exchange retryable {said}")
+        # Not every refusal means the code is dead. After a rotated client
+        # secret Google answers `invalid_client`, and with a wrong redirect
+        # URI `redirect_uri_mismatch`: the code is still good.
+        raise ExchangeConfigError(f"Token exchange refused this OAuth client {said}")

@@ -12,7 +12,10 @@ through, so the library's own code runs unchanged above it:
 - `urllib.request.urlopen`, for the code exchange (a POST to the token
   endpoint) and the userinfo request (a GET). Any other URL goes on to
   whatever `urlopen` was installed before, which under the `no_network`
-  fixture records it and refuses.
+  fixture records it and refuses. The library sends the exchange through
+  an opener of its own, which follows no redirect; while the fake is
+  installed, that request is handed to `urlopen`, so it is answered here
+  and a test's own hook on `urlopen` sees it like every other request.
 
 A grant belongs to the OAuth client it was issued to: the same refresh token
 used by another client is answered `invalid_grant`, exactly as a dead one is.
@@ -146,8 +149,19 @@ class FakeGoogleAccounts:
                 return fake._userinfo(request)
             return previous(*args, **kwargs)
 
+        previous_open = urllib.request.OpenerDirector.open
+
+        def open_(opener, fullurl, *args, **kwargs):
+            # The code exchange, sent through the library's own opener: on
+            # to `urlopen`, as it is installed now. Everything else an
+            # opener is asked for is `urlopen`'s own work, and goes on.
+            if str(getattr(fullurl, "full_url", fullurl)) == TOKEN_URI:
+                return urllib.request.urlopen(fullurl, *args, **kwargs)
+            return previous_open(opener, fullurl, *args, **kwargs)
+
         monkeypatch.setattr(AuthRequest, "__call__", transport)
         monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_)
         return self
 
     def _refresh(self, body) -> _Answer:

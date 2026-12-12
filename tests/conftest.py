@@ -1,4 +1,5 @@
-"""Path setup for the library's tests, in either of their two homes.
+"""Path setup for the library's tests, in either of their two homes, and
+the one fixture several test files share.
 
 In this repository the tests sit in `tests/` and the package in
 `src/casa_google_signin/`, with the runtime requirements installed in the
@@ -7,7 +8,10 @@ environment. A plugin carries the same files as `tests/signin/` and
 Every test asks the `signin_home` fixture which of the two it runs in, so
 none of them hard-codes a layout.
 """
+import http.server
 import sys
+import threading
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,3 +56,50 @@ from casa_google_signin.testing.fixtures import *  # noqa: E402,F401,F403
 def signin_home() -> SignInHome:
     return _HOME
 
+
+
+@pytest.fixture
+def serve():
+    """`serve(answer, ...)`: an HTTP server on this machine that gives its
+    answers in order, the last one again to every further request. An answer
+    is (status, body), (status, body, location) for a redirect, or None for
+    a request that is read and then dropped without an answer. `host` is
+    the name the returned URL uses for this machine.
+
+    Returns the server's URL and the list of what it was asked: (method,
+    path, the posted form as a dict).
+    """
+    servers = []
+
+    def start(*answers, host="127.0.0.1"):
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                posted = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                answer = answers[min(len(asked), len(answers) - 1)]
+                asked.append((self.command, self.path, dict(urllib.parse.parse_qsl(posted.decode()))))
+                if answer is None:
+                    return                       # the connection closes with nothing sent
+                status, body, *location = answer
+                self.send_response(status)
+                for url in location:
+                    self.send_header("Location", url)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                         daemon=True).start()
+        servers.append(server)
+        return f"http://{host}:{server.server_address[1]}/token", asked
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()

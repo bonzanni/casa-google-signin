@@ -10,13 +10,15 @@ from __future__ import annotations
 # ── The token endpoint: exchanging an authorization code ─────────────────────
 
 class ExchangeTerminal(RuntimeError):
-    """The authorization code is dead: the token endpoint said the grant is
-    invalid, or answered 2xx with an unusable body. The flow must be acked and
-    restarted."""
+    """The authorization code is dead or spent: the token endpoint said the
+    grant is invalid, or answered 2xx with an object that holds no usable
+    tokens. The flow must be acked and restarted."""
 
 
 class ExchangeRetryable(RuntimeError):
-    """Transport failure, 5xx or 429. The flow may still succeed: do not ack."""
+    """The exchange settled nothing: no answer, a busy or failing endpoint, a
+    redirect, or an answer that names no error. The flow may still succeed:
+    do not ack."""
 
 
 class ExchangeConfigError(RuntimeError):
