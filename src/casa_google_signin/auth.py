@@ -179,6 +179,11 @@ def _answer_detail(asked: str, answer) -> str:
     return f"{said.get('error', 'unknown')} — {said.get('error_description', '')}"
 
 
+# How long the code exchange waits for the token endpoint. It runs while the
+# collect lock is held, so it must not wait for ever.
+EXCHANGE_TIMEOUT_S = 30.0
+
+
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """urllib answers a 301, 302 or 303 to a POST by asking the address it
     names with a GET. Not for the token endpoint: an answer from anywhere
@@ -594,26 +599,32 @@ class GoogleAuth:
         # An opener of its own, because `urlopen` cannot be told to leave a
         # redirect alone.
         opener = urllib.request.build_opener(_NoRedirects)
-        answer = None
+        answer = failure = None
         try:
             try:
-                with opener.open(request) as response:
+                with opener.open(request, timeout=EXCHANGE_TIMEOUT_S) as response:
                     answer = (response.status, response.read())
             except urllib.error.HTTPError as exc:       # every status that is not 2xx
                 answer = (exc.code, exc.read())
         except (OSError, http.client.HTTPException) as exc:
             # No answer: no connection, a timeout, a connection cut before
-            # the answer was complete.
-            raise ExchangeRetryable(f"Token exchange transport failure: {exc}") from exc
+            # the answer was complete. What that means is the classifier's
+            # to say, as for every answer.
+            failure = exc
         kind = classify_token_answer(EXCHANGE, answer)
         if kind == SUCCESS:
             return _json_object(answer[1])
-        said = f"({answer[0]}): {_answer_detail(EXCHANGE, answer)}"
+
+        def text(what: str) -> str:
+            if answer is None:
+                return f"Token exchange transport failure: {failure}"
+            return f"Token exchange {what} ({answer[0]}): {_answer_detail(EXCHANGE, answer)}"
+
         if kind in (DEAD, TERMINAL):
-            raise ExchangeTerminal(f"Token exchange failed {said}")
+            raise ExchangeTerminal(text("failed")) from failure
         if kind == RETRYABLE:
-            raise ExchangeRetryable(f"Token exchange retryable {said}")
+            raise ExchangeRetryable(text("retryable")) from failure
         # Not every refusal means the code is dead. After a rotated client
         # secret Google answers `invalid_client`, and with a wrong redirect
         # URI `redirect_uri_mismatch`: the code is still good.
-        raise ExchangeConfigError(f"Token exchange refused this OAuth client {said}")
+        raise ExchangeConfigError(text("refused this OAuth client")) from failure

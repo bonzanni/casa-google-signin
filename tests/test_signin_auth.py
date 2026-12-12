@@ -1169,6 +1169,41 @@ def test_no_connection_to_the_token_endpoint_is_retryable(auth, monkeypatch):
     assert str(caught.value).startswith("Token exchange transport failure: ")
 
 
+def test_no_answer_to_an_exchange_is_judged_by_the_one_rule_too(auth, monkeypatch):
+    """With no answer the exchange asks the same function as for every
+    answer, and does what it says."""
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        port = taken.getsockname()[1]
+    monkeypatch.setattr(auth_module, "TOKEN_URI", f"http://127.0.0.1:{port}/token")
+    judged = []
+
+    def judge(asked, answer):
+        judged.append((asked, answer))
+        return auth_module.TERMINAL
+
+    monkeypatch.setattr(auth_module, "classify_token_answer", judge)
+    with pytest.raises(ExchangeTerminal):
+        auth.exchange_code("code-1", REDIRECT)
+    assert judged == [(auth_module.EXCHANGE, None)]
+
+
+def test_an_exchange_does_not_wait_for_ever(auth, token_endpoint, monkeypatch):
+    """The exchange runs while the collect lock is held: a token endpoint
+    that never answers must not hold every session up."""
+    token_endpoint((200, _TOKENS))
+    waits = []
+    real_open = urllib.request.OpenerDirector.open
+
+    def open_(opener, fullurl, data=None, timeout=None):
+        waits.append(timeout)
+        return real_open(opener, fullurl, data, timeout)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_)
+    auth.exchange_code("code-1", REDIRECT)
+    assert waits and waits[0] == auth_module.EXCHANGE_TIMEOUT_S and 0 < waits[0] <= 60
+
+
 @pytest.mark.parametrize("answer, kind, text", [
     ((400, _GRANT_REFUSED), ExchangeTerminal, "Token exchange failed (400): invalid_grant — Bad Request"),
     ((200, _body(access_token="at-1")), ExchangeTerminal,
