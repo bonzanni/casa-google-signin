@@ -407,26 +407,29 @@ ALL_FREE = {"sign-in": False, "outer": False, "walk": False}
 @KINDS
 def test_all_three_are_held_while_the_files_are_deleted_and_free_afterwards(hooked, monkeypatch,
                                                                            keep_sign_in):
-    """Asked of the lock files at every deletion, as another session would
-    ask. The outer context let go before the walk would let the plugin's
-    work start and write into a directory that is being deleted; the walk
-    lock let go would let another process rewrite a file the walk is about
-    to delete. The erase would still answer "complete"."""
+    """Asked of the lock files just before and just after every deletion,
+    the last one included, as another session would ask. The outer context
+    let go before the walk has ended would let the plugin's work start and
+    write into a directory that is being deleted; the walk lock let go
+    would let another process rewrite a file the walk is about to delete.
+    The erase would still answer "complete"."""
     world = hooked.world
     _populated(world)
     seen = []
     real = erasure._remove
 
     def remove(path):
-        seen.append((path.name, hooked.held_now()))
+        before = hooked.held_now()
         real(path)
+        seen.append((path.name, before, hooked.held_now()))
     monkeypatch.setattr(erasure, "_remove", remove)
     asked = []
     result = world.erase(keep_sign_in, before_delete=lambda: asked.append(hooked.held_now()))
     assert result["erasure"] == "complete"
     assert asked == [ALL_HELD]
-    assert {name for name, _held in seen} >= {"items.db", "cache"}
-    assert [held_then for _name, held_then in seen] == [ALL_HELD] * len(seen)
+    assert {name for name, _before, _after in seen} >= {"items.db", "cache"}
+    assert [before for _name, before, _after in seen] == [ALL_HELD] * len(seen)
+    assert [after for _name, _before, after in seen] == [ALL_HELD] * len(seen)
     assert hooked.held_now() == ALL_FREE and not held(world.dir)
 
 
