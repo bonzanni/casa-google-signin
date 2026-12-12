@@ -484,3 +484,20 @@ def test_the_lock_waits_are_patched_where_the_library_reads_them(signin_world):
         world.service().require()
         world.erase()
     assert 0.01 in waits and 0.02 in waits
+
+
+def test_the_file_names_and_stand_ins_a_plugins_tests_use_are_offered_here():
+    """The names of the data directory's files a test looks for, the key a
+    queued notice is filed under, and the two stand-ins, for a test that
+    builds them itself (two sessions with fresh server modules). The same
+    objects the library uses; none of them is a value a test patches."""
+    from casa_google_signin import erasure, locks, records, testing, token_store
+    from casa_google_signin.testing import fake_casa, fake_google_accounts
+    assert testing.EPOCH_NAME is token_store.EPOCH_NAME
+    assert testing.SIGN_IN_FILES is erasure.SIGN_IN_FILES
+    assert testing.LOCK_NAME is locks.LOCK_NAME
+    assert testing.notice_key is records.notice_key
+    assert testing.FakeGoogleAccounts is fake_google_accounts.FakeGoogleAccounts
+    assert testing.FakeCasa is fake_casa.FakeCasa
+    assert {"EPOCH_NAME", "SIGN_IN_FILES", "LOCK_NAME", "notice_key", "FakeGoogleAccounts",
+            "FakeCasa"} <= set(testing.__all__)

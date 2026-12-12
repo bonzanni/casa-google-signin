@@ -88,7 +88,9 @@
   object was built with, read-only; `account` is the configured address as
   the library compares it.
 - `casa_google_signin.testing` names what a plugin's tests use:
-  `collect_lock`, `Owner`, `state_hash` and `AUTH_SLOT`; the two lock waits
+  `collect_lock`, `Owner`, `state_hash`, `AUTH_SLOT`, `EPOCH_NAME`,
+  `SIGN_IN_FILES`, `LOCK_NAME`, `notice_key`, `FakeGoogleAccounts` and
+  `FakeCasa`; the two lock waits
   stay in their modules (`service.RECOVERY_WAIT_S`,
   `erasure.ERASE_LOCK_WAIT_S`), where a test patches them.
   `casa_callback.REASONS` is public. `world.user_signs_in(...)` is the user

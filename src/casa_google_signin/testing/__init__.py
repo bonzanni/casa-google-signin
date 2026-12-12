@@ -46,14 +46,18 @@ from typing import Iterator
 # `casa_google_signin.erasure.ERASE_LOCK_WAIT_S` in their own modules, where
 # they are read each time they are used. A copy patched here would change
 # nothing, and nothing would say so.
-from ..locks import collect_lock
-from ..records import Owner
+from ..erasure import SIGN_IN_FILES
+from ..locks import LOCK_NAME, collect_lock
+from ..records import Owner, notice_key
 from ..service import AUTH_SLOT
-from .fake_casa import state_hash
+from ..token_store import EPOCH_NAME
+from .fake_casa import FakeCasa, state_hash
+from .fake_google_accounts import FakeGoogleAccounts
 
 __all__ = [
     "network_guard", "NetworkGuard", "NetworkBlocked", "is_revoke", "is_this_machine",
     "collect_lock", "Owner", "state_hash", "AUTH_SLOT",
+    "EPOCH_NAME", "SIGN_IN_FILES", "LOCK_NAME", "notice_key", "FakeGoogleAccounts", "FakeCasa",
 ]
 
 

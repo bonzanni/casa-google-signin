@@ -192,6 +192,10 @@ place each:
 | `collect_lock(data_dir, wait=0.0)` | `casa_google_signin.testing` | The sign-in lock, held by a test to stand for another process holding it: `with collect_lock(world.dir) as held:`. |
 | `Owner(address, client)` | `casa_google_signin.testing` | The owner key a record names, for a sign-in made by another session (`world.active(owner=...)`). |
 | `state_hash(state)` | `casa_google_signin.testing` | Casa's name for a flow: the SHA-256 of the state its link carries. |
+| `EPOCH_NAME`, `LOCK_NAME` | `casa_google_signin.testing` | The names of the sign-in epoch file and the sign-in lock file in the data directory, for a test that looks for them. |
+| `SIGN_IN_FILES` | `casa_google_signin.testing` | The names of the sign-in files a data-only erase keeps (the stored sign-in, the stage, the notices); it also keeps the epoch and the lock file. |
+| `notice_key(flow, disposition)` | `casa_google_signin.testing` | The key a queued notice is filed under, for a test that arranges or reads one. |
+| `FakeGoogleAccounts`, `FakeCasa` | `casa_google_signin.testing` | The stand-ins for Google's account side and for Casa, for a test that builds them itself (two sessions with fresh server modules) rather than through the world. |
 | `AUTH_SLOT` | `casa_google_signin.testing` | The key of `setup()`'s link and the slot it is handed to Casa in, `"auth_url"`, for a test that compares the plugin's manifest with it. |
 | `REASONS` | `casa_google_signin.casa_callback` | The reasons Casa may keep the callback route closed, as the unavailable sentence lists them, for a plugin's README test. |
 | `RECOVERY_WAIT_S` | `casa_google_signin.service` | How long a call waits for another process's sign-in work (20 s). Patched there. |
