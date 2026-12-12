@@ -169,8 +169,9 @@ def world(make_signin_world):
   stated by the test. No thread sleeps.
 - `world.user_signs_in(token, account=..., scopes=...)` is the user opening
   the newest link `setup()` handed to Casa and Google sending them back
-  with a code for `token`, granted by `account` (default: the configured
-  address) with `scopes` (default: every configured scope). It returns the
+  with a code for `token`, granted by `account` (left out: the configured
+  address) with `scopes` (left out: every configured scope); an empty
+  address or no scopes, when given, are what Google is told. It returns the
   flow, Casa's name for the result; `collect()` then connects it. It fails
   when no link was handed over or Casa no longer waits on the newest one.
 - `world.casa.broker` stands in for Casa's broker: `deposits` lists each

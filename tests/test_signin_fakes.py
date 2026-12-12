@@ -331,6 +331,25 @@ def test_the_user_who_signs_in_and_what_they_grant_are_the_tests_to_choose(signi
     assert world.google.grants["rt-1"].scopes == tuple(granted)
 
 
+def test_an_empty_account_or_no_scopes_are_what_the_user_signs_in_with(signin_world):
+    """Only an account left out is the configured one: an empty address is
+    passed to Google as given, and so is an empty grant."""
+    world = signin_world
+    world.service().setup()
+    world.user_signs_in("rt-1", account="")
+    answer = world.collect()
+    assert world.google.grants["rt-1"].account == ""
+    assert answer == {"status": "ok", "messages": [EXAMPLE_CONFIG.texts.no_account],
+                      "promoted": False}
+    assert world.store.load_active() is None
+
+    world.service().setup()
+    world.user_signs_in("rt-2", scopes=())
+    world.collect()
+    assert world.google.grants["rt-2"].scopes == ()
+    assert world.store.load_active() is None
+
+
 def test_the_user_signs_in_only_through_a_link_casa_still_waits_on(signin_world):
     """No link handed over, or the newest one already settled: there is
     nothing to open, and the step says so instead of making a result."""

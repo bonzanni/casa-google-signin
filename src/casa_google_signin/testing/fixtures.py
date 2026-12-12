@@ -201,9 +201,10 @@ class SignInWorld:
         """The user opens the newest link handed to Casa (`setup()` made
         it) and grants access, and Google sends them back to Casa's
         callback with a code: Casa publishes the result. The code exchanges
-        for `token`, granted by `account` (default: the address this
-        session is configured with) with `scopes` (default: every
-        configured scope). Returns the flow, the name Casa files the result
+        for `token`, granted by `account` (left out: the address this
+        session is configured with) with `scopes` (left out: every
+        configured scope). Anything given, an empty address or no scopes
+        included, is what Google is told. Returns the flow, the name Casa files the result
         under; a collect then finds it.
 
         Fails when no link was handed to Casa, or when Casa no longer waits
@@ -214,7 +215,8 @@ class SignInWorld:
         assert len(states) == 1, "the newest link carries no single state"
         h = state_hash(states[0])
         assert self.casa.awaits_redirect(h), "Casa no longer waits on the newest link"
-        self.google.code(f"code-{h}", token, account or self.auth.subject_email,
+        self.google.code(f"code-{h}", token,
+                         self.auth.subject_email if account is None else account,
                          self.config.scopes if scopes is CURRENT else scopes)
         self.casa.redirect(h, [["code", f"code-{h}"]])
         return h
