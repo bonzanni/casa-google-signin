@@ -1,0 +1,14 @@
+{
+  "confirmation": "Google asked for a confirmation I cannot give here; nothing was done. This is yours to do in Example.",
+  "mcp_permissions": "Example needs a permission this sign-in does not include yet. Run setup_example and follow what it says.",
+  "mcp_refused": "Google's Example Items service refused the sign-in, even with a fresh token. Run setup_example, which checks the stored sign-in. If it says Example is connected, the OAuth client may lack the AI-agent setting, or the Example Items MCP API may be disabled in its Google Cloud project.",
+  "mcp_dead": "The Example sign-in is no longer valid ({detail}). Run setup_example to sign in again.",
+  "mcp_client": "Google refused the plugin's OAuth client ({detail}). Check EXAMPLE_CLIENT_ID and EXAMPLE_CLIENT_SECRET; the stored sign-in is kept.",
+  "mcp_refresh_later": "Could not refresh the Example sign-in right now ({detail}). Try again shortly.",
+  "mcp_quota": "Google's request limit for Example was reached. Try again later.",
+  "mcp_tool_error": "Google's Example Items server reported an error.",
+  "mcp_no_answer": "Google's Example Items server did not answer ({detail}).",
+  "mcp_unavailable": "Google's Example Items server is unavailable (HTTP {status}).",
+  "mcp_unreadable": "Google's answer could not be read. Try again.",
+  "mcp_tool_refused": "Google refused {tool} (HTTP {status}): {detail}"
+}

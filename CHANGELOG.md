@@ -9,3 +9,9 @@
   argument.
 - `casa_google_signin.testing`: the `no_network` fixture every test runs
   under.
+- `config`: `PluginConfig`, `ToolNames`, `McpConfig` and the texts of Google's
+  MCP server (`Texts`), rendered for the example configuration in
+  `tests/golden/texts.json`.
+- `google_mcp`: the client for Google's hosted MCP server, moved from the
+  Google Calendar plugin and parameterised by `PluginConfig`; one wording for
+  every plugin.
