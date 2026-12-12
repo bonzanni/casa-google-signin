@@ -267,3 +267,62 @@ def test_attempt_order_sorts_a_missing_mint_time_oldest():
     assert attempt_order({"minted_ts": None, "state_hash": H2}) == (0.0, H2)
     assert attempt_order({"minted_ts": 5, "state_hash": H1}) == (5, H1)
     assert attempt_order({}) == (0.0, "")
+
+
+def test_casa_lib_dir_is_appended_to_the_path_never_put_first(tmp_path, monkeypatch):
+    """/opt/casa holds modules that would shadow the plugin's own `auth` and
+    `server` if they came first on the path."""
+    install_stub_protocol(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    first = sys.path[0]
+    lib = str(tmp_path / "casa-lib")
+    CasaCallback(str(tmp_path), product="Example", spool_root=str(tmp_path), lib_dir=lib)._protocol()
+    assert sys.path[-1] == lib
+    assert sys.path[0] == first
+
+
+def test_resolve_refuses_an_index_of_another_version(tmp_path):
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    write_index(spool, root, {**good_payload(), "v": 2})
+    with pytest.raises(CallbackUnavailable):
+        make_cb(spool, root).resolve()
+
+
+@pytest.mark.parametrize("field", ["effective", "redirect_uri"])
+def test_resolve_refuses_an_empty_callback_name_or_uri(tmp_path, field):
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    payload = good_payload()
+    payload["callbacks"]["oauth"][field] = ""
+    write_index(spool, root, payload)
+    with pytest.raises(CallbackUnavailable):
+        make_cb(spool, root).resolve()
+
+
+def test_attempts_never_reads_a_hidden_file(tmp_path, monkeypatch):
+    """A hidden name is never an attempt record, whatever its suffix."""
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    write_index(spool, root, good_payload())
+    install_stub_protocol(monkeypatch, tmp_path, [])
+    attempts_mod = sys.modules["callback_attempts"]
+    seen = []
+    real = attempts_mod.validate_attempt
+    attempts_mod.validate_attempt = lambda obj, expect_hash=None: (
+        seen.append(expect_hash), real(obj, expect_hash=expect_hash))[1]
+    sd = spool / "gmail"
+    write_attempt(sd, H1)
+    (sd / "attempts" / f".{H2}.json").write_text(json.dumps({"state_hash": H2}))
+
+    assert [r["state_hash"] for r in make_cb(spool, root).attempts()] == [H1]
+    assert seen == [H1]
+
+
+def test_the_spool_root_comes_from_the_environment_when_not_given(tmp_path, monkeypatch):
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    write_index(spool, root, good_payload())
+    monkeypatch.setenv("CASA_CALLBACK_SPOOL_ROOT", str(spool))
+    route = CasaCallback(str(root), product="Example").resolve()
+    assert route.spool_dir == spool / "gmail"
