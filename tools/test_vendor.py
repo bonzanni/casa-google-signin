@@ -258,6 +258,18 @@ def test_check_finds_an_added_file(vendored):
     assert "tests/signin/test_signin_local.py" in result.stderr
 
 
+@pytest.mark.parametrize("name", ["server/casa_google_signin/__pycache__",
+                                  "tests/signin/.pytest_cache"])
+def test_check_finds_a_regular_file_named_like_a_cache_directory(vendored, name):
+    """Only directories with a cache's name are caches; a file so named is
+    content and is not in the release."""
+    repo, plugin = vendored
+    (plugin / name).write_bytes(b"not in the release\n")
+    result = vendor(repo, "check", str(plugin))
+    assert result.returncode == 1
+    assert f"not in the release: {name}" in result.stderr
+
+
 def test_check_finds_a_file_changed_together_with_its_manifest_line(vendored):
     """The edit the plugin's offline test cannot see."""
     repo, plugin = vendored

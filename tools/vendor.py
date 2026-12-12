@@ -46,7 +46,9 @@ class Refused(Exception):
 
 
 def _is_cache(rel: Path) -> bool:
-    return any(part in _CACHE_DIRS for part in rel.parts) or rel.suffix == ".pyc"
+    """A file inside a cache directory, or a compiled module. Only the
+    directory parts count: a regular file named like a cache is content."""
+    return any(part in _CACHE_DIRS for part in rel.parts[:-1]) or rel.suffix == ".pyc"
 
 
 def _walk(root: Path) -> list[Path]:
