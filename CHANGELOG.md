@@ -50,7 +50,18 @@
   hooks. "Nothing held" only for a data directory that does not exist; one
   that cannot be inspected is an incomplete erase. The full erase raises the
   sign-in epoch before it deletes anything and takes the process out of
-  service.
+  service. An erase takes the sign-in lock first, waited for with nothing
+  else held; under it the plugin's `outer_context`, tried once and never
+  waited for (work that is running: nothing was erased, and the lock is let
+  go at once); then the epoch; then the plugin's `walk_context`. The
+  plugin's work is never left waiting for its own lock behind an erase that
+  is still waiting for the sign-in lock. The README says what a plugin keeps
+  to so that none of these waits is for another: the outer context answers
+  at once; the walk lock is an innermost one, which nobody waits under; and
+  what the library runs for the plugin under its locks (`on_activate`,
+  `on_leave`, `before_delete`, `identity`) waits for nothing that another
+  process or call has to do first (a lock, a process ending, a reply), an
+  innermost lock aside.
 - `casa_google_signin.testing`: `FakeGoogleAccounts` (google-auth's refresh,
   the token endpoint and userinfo, answered by refresh token and OAuth
   client), `FakeCasa` (the real callback client over a temporary spool, and
@@ -82,10 +93,43 @@
   `collect()`, `erase()` and `google_mcp()`, with the `on_activate` and
   `on_leave` hooks. The package names it together with the configuration
   classes and the errors a plugin catches.
+- `SignIn.serving(ctx)`, the seventh call: a server's tool wrapper enters it
+  around every call, so a link handed to Casa names the call being served.
+- `SignIn.account`, `SignIn.data_dir` and `SignIn.plugin_root`: what the
+  object was built with, read-only; `account` is the configured address as
+  the library compares it.
+- `casa_google_signin.testing` names what a plugin's tests use:
+  `collect_lock`, `Owner`, `state_hash`, `AUTH_SLOT`, `EPOCH_NAME`,
+  `SIGN_IN_FILES`, `LOCK_NAME`, `notice_key`, `FakeGoogleAccounts` and
+  `FakeCasa`; the two lock waits
+  stay in their modules (`service.RECOVERY_WAIT_S`,
+  `erasure.ERASE_LOCK_WAIT_S`), where a test patches them.
+  `casa_callback.REASONS` is public. `world.user_signs_in(...)` is the user
+  using the newest link handed to Casa, and the stand-in broker records the
+  call being served at each hand-over (`call_ids`).
 - An `on_leave` hook that raises is logged by the exception's type alone (its
   text may hold anything the plugin put there) and stops nothing: the call
   that left service goes on to recover, and a full erase deletes and reports,
   also when the line cannot be written.
+- An `on_activate` hook that raises follows the same rule: the activation
+  raises `ActivationHookFailed`, whose text is "the on_activate hook raised
+  <type>" and which carries nothing of the hook's exception, so setup's
+  `unavailable`, the collect's message and the recovery's log line name the
+  type alone. A failure of the library's own part of an activation keeps
+  its text.
+- The data-only erase's report says the plugin's own data is deleted ("whatever
+  else the plugin stored is deleted"), true for a plugin with data of its own
+  and for one without.
+- The README lists what a server may import besides `SignIn`
+  (`casa_broker.deposit_file`, `DepositFailed`, `call_id`, `serving`;
+  `durable.durable_write`; `userinfo.account_email`; and
+  `signin.auth.credentials` inside `on_activate` only), each with its
+  precaution, and a test holds the list and the names to each other.
+- An activation whose `on_activate` raised runs `on_leave` (through the same
+  guarded path as every leave), so a plugin drops what its hook built before
+  it failed. The stored sign-in is kept, and the next call tries again. A
+  hook interrupted by what is not an Exception leaves the same way, and the
+  interrupt goes through unchanged.
 - `casa_google_signin.testing`: `world.interleave(point, run)` runs another
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and
