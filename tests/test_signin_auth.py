@@ -711,18 +711,22 @@ def test_a_refresh_is_judged_by_the_token_endpoints_answer_alone(signin_world, t
     ([(503, _GRANT_REFUSED), (400, _GRANT_REFUSED)], 2, RefreshTerminal),
     ([(400, _body(error="server_error")), (502, _GRANT_REFUSED)], 2, RefreshRetryable),
     ([(503, _GRANT_REFUSED), None], 2, RefreshRetryable),
+    ([(400, _body(error="server_error")), None], 2, RefreshRetryable),
+    ([(408, _GRANT_REFUSED), None], 2, RefreshRetryable),
     ([(500, _GRANT_REFUSED), (500, _GRANT_REFUSED), (500, _GRANT_REFUSED), (400, _GRANT_REFUSED)],
      3, RefreshRetryable),
     ([(429, b""), (408, b""), (401, _body(error="invalid_client"))], 3, RefreshConfigError),
     ([(400, _GRANT_REFUSED), (200, _TOKENS)], 1, RefreshTerminal),
     ([(503, _GRANT_REFUSED), (200, _TOKENS)], 2, None),
 ], ids=["503-then-a-refusal", "server_error-then-502-naming-the-grant", "503-then-nothing",
+        "server_error-then-nothing", "408-naming-the-grant-then-nothing",
         "three-500s-and-no-fourth-request", "429-then-408-then-a-refused-client",
         "a-refusal-is-not-asked-again", "503-then-tokens"])
 def test_the_last_answer_of_a_refresh_decides(signin_world, answering, answers, asked, kind):
     """google-auth asks again, up to three times in all, after a 500, 503,
     504, 408 or 429 and after a body naming `server_error`. Whatever came
-    before, the answer it stopped at is the token endpoint's answer."""
+    before, the answer it stopped at is the token endpoint's answer, and a
+    request that got none leaves nothing of the one before it."""
     world = signin_world
     world.active("rt-1")
     before = world.files()
