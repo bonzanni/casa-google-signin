@@ -23,6 +23,7 @@ import json
 import socket
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 import anyio
@@ -1614,3 +1615,149 @@ def test_an_unknown_mode_is_refused_whatever_the_plugin_allows(profile, google, 
         with pytest.raises(ValueError):
             run(client.call(profile.listing, {}, confirm=mode))
     assert grant.asked == [] and google.requests == []
+
+
+# ── The bearer of the call never reaches a text ────────────────────────────
+#
+# Google, or the SDK, can quote the access token a call was made with. Every
+# such text the client puts into an exception has that exact value replaced.
+# The grant is the test's own here: whatever hands the client its token, the
+# token of the call is the one replaced.
+
+BEARER = "ya29.echoed-by-google"
+PLACEHOLDER = "<Google access token>"
+
+
+def _bearing(profile, google, token=BEARER):
+    config = _at(profile.config, google.url)
+    google.valid_tokens.add(token)
+    return GoogleMcp(lambda force_refresh=False: (token, config.scopes), config, timeout=5.0)
+
+
+def _what_a_traceback_says(error) -> str:
+    """Every exception a rendered traceback of `error` prints, as it prints
+    it: the error, its cause, its context unless suppressed, the members of
+    a group, and theirs. Without the source lines, which quote this file."""
+    said, seen = [], set()
+    pending = [traceback.TracebackException.from_exception(error)]
+    while pending:
+        printed = pending.pop()
+        if printed is None or id(printed) in seen:
+            continue
+        seen.add(id(printed))
+        said.extend(printed.format_exception_only())
+        pending.append(printed.__cause__)
+        if not printed.__suppress_context__:
+            pending.append(printed.__context__)
+        pending.extend(printed.exceptions or ())
+    return "".join(said)
+
+
+def _holds_no_bearer(error, token=BEARER):
+    for text in (str(error), repr(error), *map(repr, error.args),
+                 _what_a_traceback_says(error)):
+        assert token not in text
+    assert error.__cause__ is None and error.__context__ is None
+
+
+def _error_result(text):
+    return _reply(result={"content": [{"type": "text", "text": text}],
+                          "isError": True, "resultType": "complete"})
+
+
+@pytest.mark.parametrize("read_by", ["the-record", "the-sdk"])
+def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google,
+                                                                   monkeypatch, read_by):
+    if read_by == "the-sdk":
+        monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+    google.fault("tools/call", "status", status=200,
+                 body=_error_result(f"Token {BEARER} may not do this ({BEARER})"))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google).call(profile.listing, {}))
+    assert str(info.value) == f"Token {PLACEHOLDER} may not do this ({PLACEHOLDER})"
+    _holds_no_bearer(info.value)
+
+
+def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, google):
+    google.fault("tools/call", "status", status=403,
+                 body=_jsonrpc_error(f"Bearer {BEARER} lacks the permission"))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google).call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_tool_refused.format(
+        tool=profile.listing, status=403, detail=f"Bearer {PLACEHOLDER} lacks the permission")
+    _holds_no_bearer(info.value)
+
+
+def test_what_the_sdk_says_about_an_answer_quoting_the_bearer_is_reported_without_it(
+        profile, texts, google):
+    """An answer the SDK cannot take: its error quotes what Google sent."""
+    google.fault("tools/call", "status", status=200, body=_reply(result=BEARER))
+    with pytest.raises(GoogleToolError) as info:
+        run(_bearing(profile, google).call(profile.listing, {}))
+    assert str(info.value).startswith(texts.mcp_tool_refused.format(
+        tool=profile.listing, status=200, detail=""))
+    assert PLACEHOLDER in str(info.value)
+    _holds_no_bearer(info.value)
+
+
+def test_a_request_that_could_not_be_sent_is_reported_without_its_bearer(profile, texts,
+                                                                        google):
+    """A token no header may carry (it ends in a space): the HTTP client
+    refuses the request and quotes the header."""
+    token = BEARER + " "
+    with pytest.raises(GoogleUnavailable) as info:
+        run(_bearing(profile, google, token).call(profile.listing, {}))
+    prefix, _, _ = texts.mcp_no_answer.partition("{detail}")
+    assert str(info.value).startswith(prefix) and PLACEHOLDER in str(info.value)
+    _holds_no_bearer(info.value, token)
+    assert google.requests == []
+
+
+def test_a_choice_quoting_the_bearer_is_offered_without_it(profile, texts, google):
+    def quoting(message):
+        prompt = message["result"]["inputRequests"]["approval_choice"]["params"]
+        prompt["requestedSchema"]["properties"]["approval_choice"]["enum"] = [
+            "ALLOW_ONCE", f"DENY {BEARER}"]
+        return message
+    google.fault("tools/call", "rewrite", fn=quoting)
+    with pytest.raises(ConfirmationRequired) as info:
+        run(_bearing(profile, google).call(profile.write, dict(_SEND), confirm="always"))
+    assert info.value.choices == ["ALLOW_ONCE", f"DENY {PLACEHOLDER}"]
+    assert str(info.value) == texts.confirmation
+    _holds_no_bearer(info.value)
+    assert google.sent == []
+
+
+def test_a_result_is_returned_as_google_gave_it(profile, google):
+    """Only the texts of errors are touched: a result is Google's answer."""
+    google.fault("tools/call", "status", status=200, body=_reply(result={
+        "content": [{"type": "text", "text": f"made with {BEARER}"}],
+        "structuredContent": {"note": f"made with {BEARER}"}, "resultType": "complete"}))
+    assert run(_bearing(profile, google).call(profile.listing, {})) == {
+        "note": f"made with {BEARER}"}
+
+
+def test_a_grant_that_hands_out_no_token_leaves_the_texts_alone(profile, texts, google):
+    """Nothing to replace: the text is not rewritten around an empty value.
+    (The HTTP client refuses the header of an empty token.)"""
+    with pytest.raises(GoogleUnavailable) as info:
+        run(_bearing(profile, google, "").call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_no_answer.format(
+        detail="LocalProtocolError: Illegal header value b'Bearer '")
+
+
+@pytest.mark.parametrize("code, kind", [("invalid_grant", GoogleSignInNeeded),
+                                        ("invalid_scope", GoogleSignInNeeded),
+                                        ("invalid_client", GoogleSignInNeeded),
+                                        ("temporarily_unavailable", GoogleUnavailable)])
+def test_a_refresh_failure_is_reported_without_the_error_behind_it(profile, google, endpoint,
+                                                                  client, code, kind):
+    """The sentence quotes the refresh error's text; the error itself does
+    not travel with it, neither as its cause nor as its context."""
+    endpoint.refuse.append(code)
+    with pytest.raises(kind) as info:
+        run(client.call(profile.listing, {}))
+    assert f"{code}: refused" in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__ is True
+    assert _what_a_traceback_says(info.value) == "".join(
+        traceback.format_exception_only(info.value))

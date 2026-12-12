@@ -46,6 +46,14 @@ answers only what the call's `confirm` mode allows (`once` → ALLOW_ONCE,
 `always` → ALLOW_TOOL_ALWAYS, and only when Google offers that choice);
 otherwise it returns ErrorData, the SDK stops without sending any answer, and
 the call raises ConfirmationRequired with the choices Google offered.
+
+The bearer of the call never reaches a text. Google or the SDK can quote the
+access token a call was made with, so every text of theirs that goes into an
+exception has that exact value replaced by `PLACEHOLDER`: the text of an
+error result, what the SDK raised, the detail of a refusal, and each choice
+of a prompt. A result is returned as Google gave it. What a failed refresh
+says goes into the sentence as it is, and the refresh error does not travel
+with the one raised here.
 """
 from __future__ import annotations
 
@@ -83,6 +91,9 @@ _ANSWERS = {"once": "ALLOW_ONCE", "always": "ALLOW_TOOL_ALWAYS"}
 # Never shown to anyone: the SDK stops on it without sending anything.
 _NOT_ANSWERED = "This call may not answer Google's confirmation."
 
+# What stands in a text where Google or the SDK quoted the call's bearer.
+PLACEHOLDER = "<Google access token>"
+
 # The JSON-RPC error codes that say a request was not run: the four of
 # JSON-RPC for a request that never reached the tool, and the protocol's own
 # for one refused before dispatch.
@@ -107,11 +118,11 @@ def _usable_token(grant: Grant, config: PluginConfig, *, force_refresh: bool) ->
     try:
         token, scopes = grant(force_refresh=force_refresh)
     except (RefreshTerminal, RefreshScopeError) as exc:
-        raise GoogleSignInNeeded(texts.mcp_dead.format(detail=exc)) from exc
+        raise GoogleSignInNeeded(texts.mcp_dead.format(detail=exc)) from None
     except RefreshConfigError as exc:
-        raise GoogleSignInNeeded(texts.mcp_client.format(detail=exc)) from exc
+        raise GoogleSignInNeeded(texts.mcp_client.format(detail=exc)) from None
     except RefreshRetryable as exc:
-        raise GoogleUnavailable(texts.mcp_refresh_later.format(detail=exc)) from exc
+        raise GoogleUnavailable(texts.mcp_refresh_later.format(detail=exc)) from None
     if config.missing_scopes(scopes):
         raise GoogleSignInNeeded(texts.mcp_permissions)
     return token
@@ -131,6 +142,7 @@ class _Exchange:
 @dataclass
 class _CallState:
     confirm: str
+    token: str = ""                     # the bearer this attempt is made with
     offered: list[str] | None = None    # set when a prompt went unanswered
     exchanges: list[_Exchange] = field(default_factory=list)
 
@@ -187,6 +199,14 @@ def _parse_body(body: bytes, content_type: str) -> dict | None:
     if isinstance(message, dict) and ("result" in message or "error" in message):
         return message
     return None
+
+
+def _without(token: str, text: str) -> str:
+    """`text` with every occurrence of the call's bearer replaced. A grant
+    that handed out no token leaves nothing to replace."""
+    if not isinstance(token, str) or not token:
+        return text
+    return text.replace(token, PLACEHOLDER)
 
 
 def _ok(exchange: _Exchange) -> bool:
@@ -289,7 +309,7 @@ class GoogleMcp:
     async def _attempt(self, token: str, tool: str, arguments: dict, confirm: str):
         """One call to Google. Returns the outcome dict or _UNAUTHORIZED, or
         raises; see the module docstring for the rules."""
-        state = _CallState(confirm=confirm)
+        state = _CallState(confirm=confirm, token=token)
 
         async def sent(request: httpx2.Request) -> None:
             if request.method == "POST":
@@ -327,10 +347,10 @@ class GoogleMcp:
             _CALL.reset(reset)
         return self._decide(tool, arguments, state, sdk_result, sdk_error)
 
-    def _outcome(self, result: dict) -> dict:
+    def _outcome(self, result: dict, token: str) -> dict:
         texts = self._config.texts
         if result.get("isError"):
-            text = _text(result) or texts.mcp_tool_error
+            text = _without(token, _text(result)) or texts.mcp_tool_error
             if "RESOURCE_EXHAUSTED" in text:
                 raise GoogleQuotaExceeded(texts.mcp_quota)
             raise GoogleToolError(text)
@@ -343,16 +363,21 @@ class GoogleMcp:
         texts, mcp = self._config.texts, self._config.mcp
         calls = [e for e in state.exchanges if e.method == "tools/call"]
         completed = [result for result in map(_completed, calls) if result is not None]
+        token = state.token
         if completed:
-            return self._outcome(completed[-1])
+            return self._outcome(completed[-1], token)
         if sdk_error is None and sdk_result is not None:
             # The SDK read a result the hook could not: it is still Google's.
-            return self._outcome(sdk_result.model_dump(by_alias=True, mode="json"))
+            return self._outcome(sdk_result.model_dump(by_alias=True, mode="json"), token)
         if state.offered is not None:
-            raise ConfirmationRequired(tool, arguments, state.offered, texts.confirmation)
-        # From here the last tools/call exchange decides alone.
+            raise ConfirmationRequired(
+                tool, arguments, [_without(token, choice) for choice in state.offered],
+                texts.confirmation)
+        # From here the last tools/call exchange decides alone. What the SDK
+        # raised is quoted in two of the sentences below.
+        no_answer = texts.mcp_no_answer.format(detail=_without(token, _describe(sdk_error)))
         if not calls:
-            raise GoogleUnavailable(texts.mcp_no_answer.format(detail=_describe(sdk_error)))
+            raise GoogleUnavailable(no_answer)
         last = calls[-1]
         writes = tool in mcp.maybe_done_tools
         check = " " + mcp.check_suffix if writes else ""
@@ -362,8 +387,7 @@ class GoogleMcp:
             # is no proof that the request left.
             if unanswered and not _never_sent(sdk_error, last.request):
                 raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
-            raise GoogleUnavailable(
-                texts.mcp_no_answer.format(detail=_describe(sdk_error)) + check)
+            raise GoogleUnavailable(no_answer + check)
         if last.status == 401:
             return _UNAUTHORIZED
         # The JSON-RPC error member only: a result can quote the item itself.
@@ -378,7 +402,7 @@ class GoogleMcp:
             raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
         if _ok(last) and last.message is None:
             raise GoogleUnavailable(texts.mcp_unreadable)
-        detail = _message_text(last.message) or _describe(sdk_error)
+        detail = _without(token, _message_text(last.message) or _describe(sdk_error))
         raise GoogleToolError(texts.mcp_tool_refused.format(
             tool=tool, status=last.status, detail=detail))
 
