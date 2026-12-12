@@ -119,13 +119,17 @@ class FakeGoogleAccounts:
         def refresh(credentials, request):
             fake._refresh(credentials)
 
-        def urlopen(request, *args, **kwargs):
+        def urlopen(*args, **kwargs):
+            # urlopen's own signature: `url` positionally or by keyword. What
+            # is not Google's account side goes on exactly as it was passed,
+            # so the network guard below sees every form.
+            request = args[0] if args else kwargs.get("url")
             url = str(getattr(request, "full_url", request))
             if url == TOKEN_URI:
                 return fake._exchange(request)
             if url == USERINFO_URL:
                 return fake._userinfo(request)
-            return previous(request, *args, **kwargs)
+            return previous(*args, **kwargs)
 
         monkeypatch.setattr(Credentials, "refresh", refresh)
         monkeypatch.setattr(urllib.request, "urlopen", urlopen)
