@@ -1,0 +1,148 @@
+"""Test support shared by the library's tests and every plugin's tests.
+
+Never imported at run time: a plugin's server imports nothing from here.
+
+`network_guard` keeps a test off the network. Google's token revoke endpoint
+gets special treatment because a revoke is the one call that does harm beyond
+the test: it ends every sign-in of the Google Cloud project the plugins share,
+so no code path may ever make it. A revoke is recorded wherever it is seen,
+and the guard's `check()` fails on any revoke or any other attempt to leave
+this machine, also when the code under test swallowed the error.
+"""
+from __future__ import annotations
+
+import socket
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Iterator
+
+LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+class NetworkBlocked(OSError):
+    """A test tried to reach a host that is not this machine."""
+
+
+def is_revoke(url) -> bool:
+    """True for any URL whose path ends in /revoke: Google's endpoints
+    (oauth2.googleapis.com/revoke, accounts.google.com/o/oauth2/revoke) and
+    any other spelling of one."""
+    return urllib.parse.urlsplit(str(url)).path.rstrip("/").endswith("/revoke")
+
+
+@dataclass
+class NetworkGuard:
+    revokes: list = field(default_factory=list)    # revoke URLs, answered or refused, never sent
+    attempts: list = field(default_factory=list)   # every other refused request, connection or lookup
+
+    def check(self) -> None:
+        assert self.revokes == [], f"asked Google to revoke a token {len(self.revokes)} time(s): {self.revokes}"
+        assert self.attempts == [], f"the test tried to reach the network: {self.attempts}"
+
+
+class _Ok:
+    """What a revoke through urlopen gets back, so the code goes on and the
+    test fails at its check rather than somewhere the code catches."""
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        return b""
+
+    def getcode(self):
+        return 200
+
+
+@contextmanager
+def network_guard() -> Iterator[NetworkGuard]:
+    """Refuse every connection that leaves this machine while the block runs.
+
+    - `urllib.request.urlopen`: a revoke is recorded and answered 200; any
+      other request is recorded and refused.
+    - `requests` (the transport google-auth refreshes through) and
+      `http.client`: a revoke is recorded and refused before anything is sent.
+    - Sockets: a connection or name lookup for anything but this machine is
+      recorded and refused. Unix sockets and loopback stay usable, because
+      Casa's broker is a Unix socket and the MCP tests run local servers.
+
+    Everything patched is restored when the block ends.
+    """
+    import http.client
+
+    import requests.adapters
+
+    guard = NetworkGuard()
+
+    def refuse(what):
+        guard.attempts.append(what)
+        raise NetworkBlocked(f"tests may not reach the network ({what})")
+
+    def refuse_revoke(url):
+        guard.revokes.append(url)
+        raise NetworkBlocked(f"tests may never ask Google to revoke a token ({url})")
+
+    real_send = requests.adapters.HTTPAdapter.send
+    real_putrequest = http.client.HTTPConnection.putrequest
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_getaddrinfo = socket.getaddrinfo
+    real_urlopen = urllib.request.urlopen
+
+    def urlopen(req, *args, **kwargs):
+        url = str(getattr(req, "full_url", req))
+        if is_revoke(url):
+            guard.revokes.append(url)
+            return _Ok()
+        refuse(url)
+
+    def send(adapter, request, *args, **kwargs):
+        if is_revoke(request.url):
+            refuse_revoke(request.url)
+        return real_send(adapter, request, *args, **kwargs)
+
+    def putrequest(conn, method, url, *args, **kwargs):
+        if is_revoke(url):
+            refuse_revoke(f"{conn.host}{url}")
+        return real_putrequest(conn, method, url, *args, **kwargs)
+
+    def _local(sock, address) -> bool:
+        return sock.family == socket.AF_UNIX or (
+            isinstance(address, tuple) and address[0] in LOCAL_HOSTS)
+
+    def connect(sock, address):
+        if not _local(sock, address):
+            refuse(address)
+        return real_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if not _local(sock, address):
+            refuse(address)
+        return real_connect_ex(sock, address)
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host is not None and host not in LOCAL_HOSTS:
+            refuse(host)
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    urllib.request.urlopen = urlopen
+    requests.adapters.HTTPAdapter.send = send
+    http.client.HTTPConnection.putrequest = putrequest
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.getaddrinfo = getaddrinfo
+    try:
+        yield guard
+    finally:
+        urllib.request.urlopen = real_urlopen
+        requests.adapters.HTTPAdapter.send = real_send
+        http.client.HTTPConnection.putrequest = real_putrequest
+        socket.socket.connect = real_connect
+        socket.socket.connect_ex = real_connect_ex
+        socket.getaddrinfo = real_getaddrinfo
