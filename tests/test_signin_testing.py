@@ -5,6 +5,7 @@ Google's revoke endpoint ends every sign-in of the Google Cloud project the
 plugins share. The guard is checked here directly, outside the autouse
 fixture, so a failing teardown can be observed instead of failing this test.
 """
+import http.client
 import socket
 import tempfile
 import urllib.request
@@ -56,6 +57,16 @@ def test_a_revoke_through_requests_is_recorded_and_never_sent():
         with pytest.raises(NetworkBlocked):
             requests.post("https://oauth2.googleapis.com/revoke", data={"token": "x"}, timeout=1)
     assert guard.revokes == ["https://oauth2.googleapis.com/revoke"]
+
+
+def test_a_revoke_through_http_client_is_recorded_and_never_sent():
+    with network_guard() as guard:
+        conn = http.client.HTTPSConnection("oauth2.googleapis.com", timeout=1)
+        with pytest.raises(NetworkBlocked):
+            conn.request("POST", "/revoke", body="token=x")
+        conn.close()
+    assert guard.revokes == ["oauth2.googleapis.com/revoke"]
+    assert guard.attempts == []
 
 
 def test_a_request_to_another_host_through_requests_is_refused():
@@ -111,11 +122,13 @@ def test_unix_sockets_and_loopback_stay_usable():
 
 def test_everything_is_restored_when_the_guard_ends():
     before = (urllib.request.urlopen, socket.socket.connect, socket.socket.connect_ex,
-              socket.getaddrinfo, requests.adapters.HTTPAdapter.send)
+              socket.getaddrinfo, requests.adapters.HTTPAdapter.send,
+              http.client.HTTPConnection.putrequest)
     with network_guard():
         pass
     after = (urllib.request.urlopen, socket.socket.connect, socket.socket.connect_ex,
-             socket.getaddrinfo, requests.adapters.HTTPAdapter.send)
+             socket.getaddrinfo, requests.adapters.HTTPAdapter.send,
+             http.client.HTTPConnection.putrequest)
     # The autouse fixture is still active around this test, so "restored"
     # means: back to what was in place before this guard started.
     assert before == after
