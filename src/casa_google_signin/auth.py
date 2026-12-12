@@ -179,8 +179,9 @@ def _answer_detail(asked: str, answer) -> str:
     return f"{said.get('error', 'unknown')} — {said.get('error_description', '')}"
 
 
-# How long the code exchange waits for the token endpoint. It runs while the
-# collect lock is held, so it must not wait for ever.
+# How long the code exchange waits, each time it waits, for the token
+# endpoint to connect or to send more. It runs while the collect lock is
+# held, so an endpoint that has stopped answering must not hold it.
 EXCHANGE_TIMEOUT_S = 30.0
 
 
