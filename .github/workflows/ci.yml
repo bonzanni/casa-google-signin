@@ -31,6 +31,9 @@ jobs:
         run: |
           python tools/vendor.py manifest
           git diff --exit-code -- src/casa_google_signin/SHA256SUMS
+          # git diff passes an untracked file, so a manifest deleted from the
+          # commit and written afresh above would get through without this.
+          test -z "$(git status --porcelain -- src/casa_google_signin/SHA256SUMS)"
       - run: python -m pytest tests tools -q
 
   release:
