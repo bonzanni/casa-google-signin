@@ -50,8 +50,9 @@ def _files_under(root, prefix: str) -> set[str]:
     out = set()
     for path in root.rglob("*"):
         rel = path.relative_to(root)
-        # Only directory parts name a cache: a file called __pycache__ is content.
-        if any(part in _CACHE_DIRS for part in rel.parts[:-1]) or path.suffix == ".pyc":
+        # Only files inside a cache directory are left out: a file called
+        # __pycache__, or a .pyc anywhere else, is content.
+        if any(part in _CACHE_DIRS for part in rel.parts[:-1]):
             continue
         if path.is_file():
             out.add(prefix + rel.as_posix())
@@ -74,16 +75,18 @@ def test_no_file_is_missing_from_the_manifest(signin_home):
     assert sorted(present - set(_manifest(signin_home))) == []
 
 
-def test_a_regular_file_named_like_a_cache_directory_is_counted(tmp_path):
-    """Only directories with a cache's name are caches; a file so named is
-    content the manifest must list."""
+def test_only_files_inside_a_cache_directory_are_left_out(tmp_path):
+    """Only files inside a __pycache__ or .pytest_cache directory are caches;
+    a file named like one, or a .pyc anywhere else, is content the manifest
+    must list."""
     (tmp_path / "__pycache__").write_bytes(b"x")
     (tmp_path / "sub" / ".pytest_cache").mkdir(parents=True)
     (tmp_path / "sub" / ".pytest_cache" / "v").write_bytes(b"x")
     (tmp_path / "sub" / "__pycache__").mkdir()
     (tmp_path / "sub" / "__pycache__" / "m.cpython-311.pyc").write_bytes(b"x")
     (tmp_path / "sub" / "m.py").write_bytes(b"x")
-    assert _files_under(tmp_path, "p/") == {"p/__pycache__", "p/sub/m.py"}
+    (tmp_path / "sub" / "x.pyc").write_bytes(b"x")
+    assert _files_under(tmp_path, "p/") == {"p/__pycache__", "p/sub/m.py", "p/sub/x.pyc"}
 
 
 def test_the_version_is_the_version_file(signin_home):
