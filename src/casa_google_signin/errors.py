@@ -38,7 +38,8 @@ class RefreshTerminal(RuntimeError):
 
 
 class RefreshRetryable(RuntimeError):
-    """Transport failure refreshing. The token is still good: keep it."""
+    """The refresh settled nothing: no answer, a busy or failing endpoint, or
+    an answer that names no error. The token may still be good: keep it."""
 
 
 class RefreshConfigError(RuntimeError):

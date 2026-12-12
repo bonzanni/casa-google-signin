@@ -27,7 +27,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as AuthRequest
 from google.oauth2.credentials import Credentials
 
@@ -145,18 +144,42 @@ def _grant_refused(status: int | None, code: str) -> bool:
     return status is not None and 400 <= status < 500 and code in _CREDENTIAL_DEAD_CODES
 
 
-class _Answered:
-    """google-auth's transport, keeping the HTTP status of the last answer
-    it received: google-auth's RefreshError does not carry the status."""
+class _TokenEndpoint:
+    """google-auth's HTTP transport for one refresh, keeping the answer to
+    the last request it carried: (status, body), or None while that request
+    has no answer. google-auth's own error tells neither the status nor,
+    always, the body.
+
+    No redirect is followed: an answer from wherever a redirect points is
+    not the token endpoint's, and the grant is never sent there.
+    """
 
     def __init__(self):
         self._transport = AuthRequest()
-        self.status: int | None = None
+        self.answer: tuple[int, bytes] | None = None
 
     def __call__(self, *args, **kwargs):
+        self.answer = None
+        kwargs["allow_redirects"] = False
         response = self._transport(*args, **kwargs)
-        self.status = response.status
+        self.answer = (response.status, response.data)
         return response
+
+
+_REFRESH_ERRORS = {DEAD: RefreshTerminal, SCOPE: RefreshScopeError, CONFIGURATION: RefreshConfigError}
+
+
+def _answer_detail(answer) -> str:
+    """What a token endpoint answer says went wrong, for a log line or a
+    person: the error code and description of a body that names them. Never
+    the body itself: a 2xx answer holds tokens."""
+    status, body = answer
+    said = _json_object(body)
+    if said is None:
+        return "unparseable body"
+    if 200 <= status < 300:
+        return "no usable token"
+    return f"{said.get('error', 'unknown')} — {said.get('error_description', '')}"
 
 
 def owner_of(auth) -> Owner:
@@ -179,22 +202,6 @@ def _error_code(body) -> str:
         return ""
     code = body.get("error")
     return code.strip().lower() if isinstance(code, str) else ""
-
-
-def _refresh_error_code(exc) -> str:
-    """The OAuth2 error code of the answer a google-auth RefreshError
-    carries, or "".
-
-    google-auth raises `RefreshError("<error>: <description>", <body>,
-    retryable=...)` for an answer whose body parsed as a JSON object, and
-    `RefreshError(<the body as text>)` for any other, so only a parsed body
-    names a code. The message is never read for one: text that merely
-    begins with an error code is not Google's answer.
-    """
-    for arg in getattr(exc, "args", ()):
-        if isinstance(arg, dict):
-            return _error_code(arg)
-    return ""
 
 
 class GoogleAuth:
@@ -491,27 +498,38 @@ class GoogleAuth:
         return credentials
 
     def _refresh_in_place(self, credentials: Credentials) -> None:
-        """Refresh `credentials`; a failure is raised as one of three kinds."""
-        transport = _Answered()
+        """Refresh `credentials`. A failure is raised as RefreshTerminal,
+        RefreshScopeError, RefreshConfigError or RefreshRetryable, and which
+        one is decided by the token endpoint's final answer alone
+        (`classify_token_answer`).
+
+        google-auth sends the request, and repeats it up to three times
+        while the endpoint is busy or failing, so the answer that counts is
+        the last one. What google-auth raises decides nothing: it is kept as
+        the cause, for whoever reads the log.
+        """
+        endpoint = _TokenEndpoint()
+        failure = None
         try:
-            credentials.refresh(transport)
-        except RefreshError as exc:
-            # google-auth marks the error retryable when the token endpoint
-            # answered with a retryable status or code, after its own
-            # retries; it leaves a 502 unmarked, so the status is judged
-            # here too. Calling either dead would delete a working refresh
-            # token over an outage. getattr: an exception without the
-            # attribute is judged by the status and its code alone.
-            if getattr(exc, "retryable", False) or _server_side(transport.status):
-                raise RefreshRetryable(str(exc)) from exc
-            code = _refresh_error_code(exc)
-            if _grant_refused(transport.status, code):
-                raise RefreshTerminal(str(exc)) from exc
-            if code == "invalid_scope":
-                raise RefreshScopeError(str(exc)) from exc
-            raise RefreshConfigError(str(exc)) from exc
+            credentials.refresh(endpoint)
         except Exception as exc:
-            raise RefreshRetryable(str(exc)) from exc
+            failure = exc
+        answer = endpoint.answer
+        kind = classify_token_answer(REFRESH, answer)
+        if kind == SUCCESS and failure is None:
+            return
+        if failure is None:
+            # google-auth took an answer that holds no usable access token.
+            # It must not stay behind as one that is good until it expires.
+            credentials.token = None
+        if answer is None:
+            text = "no answer from the token endpoint" + (f" ({failure})" if failure else "")
+        else:
+            text = f"the token endpoint answered {answer[0]}: {_answer_detail(answer)}"
+        # A usable answer that google-auth still raised on is not a refreshed
+        # grant (it takes a 200 only, and expects `expires_in` to be a
+        # number): retryable, like every answer that settles nothing.
+        raise _REFRESH_ERRORS.get(kind, RefreshRetryable)(text) from failure
 
     def refresh_and_verify(self, refresh_token: str) -> str:
         """Refresh, then ask whose grant it is: the address Google verified,

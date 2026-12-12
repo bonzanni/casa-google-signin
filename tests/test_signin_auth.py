@@ -15,8 +15,10 @@ session, and each fails silently when it is wrong:
 The tests run the real `GoogleAuth` and `TokenStore`; Google's account side is
 `FakeGoogleAccounts`, which answers at google-auth's own boundary.
 """
+import http.server
 import io
 import json
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -598,111 +600,37 @@ def test_the_rule_reads_a_body_handed_over_as_text_the_same_way():
     assert classify_token_answer(REFRESH, (200, _TOKENS.decode())) == "success"
 
 
-# ── How a refresh failure is classified ──────────────────────────────────────
-
-def _refresh_raising(monkeypatch, exc):
-    monkeypatch.setattr(Credentials, "refresh", MagicMock(side_effect=exc))
-
-
-@pytest.mark.parametrize("exc, kind", [
-    (RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"}),
-     RefreshConfigError),                                           # no answer from Google behind it
-    (RefreshError("invalid_grant: but retryable", {"error": "invalid_grant"}, retryable=True),
-     RefreshRetryable),                                             # google-auth's own verdict first
-    (RefreshError("server_error: backend error", retryable=True), RefreshRetryable),
-    (RefreshError("invalid_client: Unauthorized", {"error": "invalid_client"}), RefreshConfigError),
-    (RefreshError("unauthorized_client: nope", {"error": "unauthorized_client"}), RefreshConfigError),
-    (RefreshError("The credentials do not contain the necessary fields need to refresh the "
-                  "access token."), RefreshConfigError),            # raised before any request
-    (RefreshError("invalid_scope: Bad Request", {"error": "invalid_scope"}), RefreshScopeError),
-    (RefreshError("invalid_scope: Bad Request"), RefreshConfigError),   # the message is never read
-    (OSError("connection reset"), RefreshRetryable),
-    (ValueError("anything else"), RefreshRetryable),
-], ids=["no-answer-behind-it", "retryable-first", "server-error",
-        "invalid_client", "unauthorized_client", "before-any-request", "invalid_scope",
-        "invalid_scope-message-only",
-        "transport", "unclassified"])
-def test_a_refresh_failure_is_one_of_three_kinds(auth, monkeypatch, exc, kind):
-    """Raised by google-auth with no answer from Google reaching the
-    transport: never "dead". A refused client, a refused scope and anything
-    unclassified are not either: destroying a working sign-in needs positive
-    evidence, which only an answer gives (the table below)."""
-    _refresh_raising(monkeypatch, exc)
-    with pytest.raises(kind) as caught:
-        auth.probe_refresh("rt-1", SCOPES)
-    assert type(caught.value) is kind
-
-
-def test_a_refused_scope_is_on_the_configuration_side(auth, monkeypatch):
-    _refresh_raising(monkeypatch, RefreshError("invalid_scope: no", {"error": "invalid_scope"}))
-    with pytest.raises(RefreshConfigError):
-        auth.probe_refresh("rt-1")
-
-
-def test_a_refresh_error_without_a_retryable_attribute_is_never_dead_without_an_answer(auth, monkeypatch):
-    class Bare(Exception):
-        pass
-
-    monkeypatch.setattr(auth_module, "RefreshError", Bare)
-    _refresh_raising(monkeypatch, Bare("invalid_grant", {"error": "invalid_grant"}))
-    with pytest.raises(RefreshConfigError):
-        auth.probe_refresh("rt-1")
-
-
-# (id, the token endpoint's answer to a refresh: (status, body), or an
-# exception the transport raises; the kind of failure it is). Only a 4xx
-# answer whose body parses as an object naming the grant says it is dead.
-REFRESH_ANSWERS = [
-    ("400-invalid_grant", (400, _GRANT_REFUSED), RefreshTerminal),
-    ("401-invalid_grant", (401, _GRANT_REFUSED), RefreshTerminal),
-    ("400-invalid_token", (400, b'{"error": "invalid_token"}'), RefreshTerminal),
-    ("502-invalid_grant", (502, _GRANT_REFUSED), RefreshRetryable),
-    ("500-invalid_grant", (500, _GRANT_REFUSED), RefreshRetryable),
-    ("503-invalid_grant", (503, _GRANT_REFUSED), RefreshRetryable),
-    ("302-invalid_grant", (302, _GRANT_REFUSED), RefreshConfigError),
-    ("400-invalid_client", (400, b'{"error": "invalid_client"}'), RefreshConfigError),
-    ("401-invalid_client", (401, b'{"error": "invalid_client", "error_description": "Unauthorized"}'),
-     RefreshConfigError),
-    ("400-unauthorized_client", (400, b'{"error": "unauthorized_client"}'), RefreshConfigError),
-    ("400-invalid_scope", (400, b'{"error": "invalid_scope"}'), RefreshScopeError),
-    ("400-no-error-field", (400, b"{}"), RefreshConfigError),
-    ("400-error-not-text", (400, b'{"error": 17}'), RefreshConfigError),
-    ("400-json-list", (400, b'["invalid_grant"]'), RefreshRetryable),
-    ("400-json-string", (400, b'"invalid_grant"'), RefreshConfigError),
-    ("400-plain-text", (400, b"invalid_grant: upstream response could not be verified"),
-     RefreshConfigError),
-    ("400-plain-text-scope", (400, b"invalid_scope: upstream response could not be verified"),
-     RefreshConfigError),
-    ("timeout", TransportError("read timed out"), RefreshRetryable),
-]
-
+# ── How a refresh is judged ──────────────────────────────────────────────────
 
 class _AnsweringEndpoint:
-    """The token endpoint giving one answer to every request it is sent, so
-    google-auth's parsing runs for real; counts the requests."""
+    """The token endpoint giving its answers in order, the last one again to
+    every further request, so google-auth's parsing and retries run for
+    real; counts the requests. An answer is (status, body), or None for a
+    request that gets none."""
 
-    def __init__(self, answer):
-        self.answer = answer
+    def __init__(self, answers):
+        self.answers = list(answers)
         self.requests = 0
 
     def __call__(self, *args, **kwargs):
+        answer = self.answers[min(self.requests, len(self.answers) - 1)]
         self.requests += 1
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        status, body = self.answer
+        if answer is None:
+            raise TransportError("the connection was reset")
+        status, body = answer
         return MagicMock(status=status, data=body, headers={})
 
 
 @pytest.fixture
 def answering(monkeypatch):
-    """`answering(answer)`: from now on the token endpoint gives `answer`, in
-    google-auth's own transport. A request for any other URL is not answered:
-    it goes on to the transport that was installed before. google-auth's
-    waits between its own retries are skipped."""
+    """`answering(answer, ...)`: from now on the token endpoint gives these
+    answers, in google-auth's own transport. A request for any other URL is
+    not answered: it goes on to the transport that was installed before.
+    google-auth's waits between its own retries are skipped."""
     monkeypatch.setattr(_exponential_backoff.time, "sleep", lambda _seconds: None)
 
-    def install(answer) -> _AnsweringEndpoint:
-        endpoint = _AnsweringEndpoint(answer)
+    def install(*answers) -> _AnsweringEndpoint:
+        endpoint = _AnsweringEndpoint(answers)
         installed = AuthRequest.__call__
 
         def transport(request, *args, **kwargs):
@@ -715,29 +643,193 @@ def answering(monkeypatch):
     return install
 
 
+_REFRESH_ERROR = {"dead": RefreshTerminal, "retryable": RefreshRetryable,
+                  "scope": RefreshScopeError, "configuration": RefreshConfigError}
+
+# google-auth, which sends the refresh, takes a 200 only as a refreshed grant
+# and raises on every other 2xx. A usable answer under another 2xx status is
+# therefore not a refreshed grant here: it is asked for again.
+_ONLY_A_200_REFRESHES = {"201-tokens": "retryable"}
+
+
 @pytest.mark.parametrize("owned", [True, False], ids=["owned", "not-owned"])
-@pytest.mark.parametrize("answer, kind", [row[1:] for row in REFRESH_ANSWERS],
-                         ids=[row[0] for row in REFRESH_ANSWERS])
-def test_only_a_definite_refusal_of_the_grant_removes_it(signin_world, answering, answer, kind, owned):
-    """What Google answered, as google-auth reads it, decides the kind; only
-    the dead kind removes the stored sign-in, and a record this session does
-    not own is never sent to Google at all."""
+@pytest.mark.parametrize("name, answer, refresh", [(row[0], row[1], row[3]) for row in TOKEN_ANSWERS],
+                         ids=[row[0] for row in TOKEN_ANSWERS])
+def test_a_refresh_is_judged_by_the_token_endpoints_answer_alone(signin_world, answering, name,
+                                                                answer, refresh, owned):
+    """Every row of the rule, through google-auth: only the dead class
+    removes the stored sign-in, and a record this session does not own is
+    never sent to Google at all."""
     world = signin_world
     world.active("rt-1", owner=None if owned else Owner(OP, "client-other"))
     before = world.files()
     endpoint = answering(answer)
-    assert _load(world) is False and not world.auth.in_service
+    expected = _ONLY_A_200_REFRESHES.get(name, refresh)
+    loaded = _load(world)
     if not owned:
-        assert endpoint.requests == 0 and world.files() == before
+        assert loaded is False and endpoint.requests == 0 and world.files() == before
         return
     assert endpoint.requests >= 1
+    if expected == "success":
+        assert loaded is True and world.auth.in_service and world.files() == before
+        world.auth.probe_refresh("rt-1", SCOPES)
+        return
+    assert loaded is False and not world.auth.in_service
+    if expected == "dead":
+        assert ACTIVE_NAME not in world.files()
+    else:
+        assert world.files() == before
+    with pytest.raises(_REFRESH_ERROR[expected]) as caught:
+        world.auth.probe_refresh("rt-1", SCOPES)
+    assert type(caught.value) is _REFRESH_ERROR[expected]
+    assert "at-1" not in str(caught.value) and "rt-new" not in str(caught.value)   # no token in a message
+
+
+@pytest.mark.parametrize("answers, asked, kind", [
+    ([(503, _GRANT_REFUSED), (400, _GRANT_REFUSED)], 2, RefreshTerminal),
+    ([(400, _body(error="server_error")), (502, _GRANT_REFUSED)], 2, RefreshRetryable),
+    ([(503, _GRANT_REFUSED), None], 2, RefreshRetryable),
+    ([(500, _GRANT_REFUSED), (500, _GRANT_REFUSED), (500, _GRANT_REFUSED), (400, _GRANT_REFUSED)],
+     3, RefreshRetryable),
+    ([(429, b""), (408, b""), (401, _body(error="invalid_client"))], 3, RefreshConfigError),
+    ([(400, _GRANT_REFUSED), (200, _TOKENS)], 1, RefreshTerminal),
+    ([(503, _GRANT_REFUSED), (200, _TOKENS)], 2, None),
+], ids=["503-then-a-refusal", "server_error-then-502-naming-the-grant", "503-then-nothing",
+        "three-500s-and-no-fourth-request", "429-then-408-then-a-refused-client",
+        "a-refusal-is-not-asked-again", "503-then-tokens"])
+def test_the_last_answer_of_a_refresh_decides(signin_world, answering, answers, asked, kind):
+    """google-auth asks again, up to three times in all, after a 500, 503,
+    504, 408 or 429 and after a body naming `server_error`. Whatever came
+    before, the answer it stopped at is the token endpoint's answer."""
+    world = signin_world
+    world.active("rt-1")
+    before = world.files()
+    endpoint = answering(*answers)
+    loaded = _load(world)
+    assert endpoint.requests == asked
+    if kind is None:
+        assert loaded is True and world.auth.in_service and world.files() == before
+        return
+    assert loaded is False
     if kind is RefreshTerminal:
         assert ACTIVE_NAME not in world.files()
     else:
         assert world.files() == before
+    endpoint.requests = 0
     with pytest.raises(kind) as caught:
         world.auth.probe_refresh("rt-1", SCOPES)
-    assert type(caught.value) is kind
+    assert type(caught.value) is kind and endpoint.requests == asked
+
+
+@pytest.fixture
+def serve():
+    """`serve(status, body, location=None, host=...)`: an HTTP server on
+    this machine that gives that one answer to every request. Returns its
+    URL and the list of (method, path) it was asked."""
+    servers = []
+
+    def start(status, body=b"", location=None, host="127.0.0.1"):
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                asked.append((self.command, self.path))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://{host}:{server.server_address[1]}/token", asked
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("redirected", [False, True], ids=["refused-by-the-endpoint", "redirected-to-a-refusal"])
+def test_a_refresh_does_not_follow_a_redirect_from_the_token_endpoint(signin_world, serve, monkeypatch,
+                                                                      redirected):
+    """Over real HTTP. A refusal by the token endpoint removes the sign-in.
+    A redirect to a host that would refuse it does not: that host's answer
+    would not be the token endpoint's, and it is never asked."""
+    world = signin_world
+    world.active("rt-1")
+    before = world.files()
+    refusing, refusing_asked = serve(400, _GRANT_REFUSED, host="localhost" if redirected else "127.0.0.1")
+    endpoint, endpoint_asked = serve(302, _GRANT_REFUSED, location=refusing) if redirected else (
+        refusing, refusing_asked)
+    monkeypatch.setattr(auth_module, "TOKEN_URI", endpoint)
+    assert _load(world) is False
+    assert endpoint_asked == [("POST", "/token")]
+    if not redirected:
+        assert ACTIVE_NAME not in world.files()
+        return
+    assert refusing_asked == [] and world.files() == before
+    with pytest.raises(RefreshRetryable):
+        world.auth.probe_refresh("rt-1", SCOPES)
+    assert refusing_asked == []
+
+
+def _refresh_raising(monkeypatch, exc):
+    monkeypatch.setattr(Credentials, "refresh", MagicMock(side_effect=exc))
+
+
+class _NotGoogleAuths(Exception):
+    """An error of another kind, carrying what a refusal would."""
+
+
+@pytest.mark.parametrize("exc", [
+    RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"}),
+    RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"}, retryable=True),
+    RefreshError("invalid_scope: Bad Request", {"error": "invalid_scope"}),
+    RefreshError("invalid_client: Unauthorized", {"error": "invalid_client"}),
+    RefreshError("The credentials do not contain the necessary fields need to refresh the "
+                 "access token."),
+    _NotGoogleAuths("invalid_grant", {"error": "invalid_grant"}),
+    OSError("connection reset"),
+    ValueError("anything else"),
+], ids=["invalid_grant", "invalid_grant-marked-retryable", "invalid_scope", "invalid_client",
+        "before-any-request", "another-kind-of-error", "transport", "unclassified"])
+def test_an_error_with_no_answer_from_the_token_endpoint_behind_it_is_retryable(auth, monkeypatch, exc):
+    """What an error says, or what kind it is, decides nothing: without an
+    answer from the token endpoint, nothing is known about the grant."""
+    _refresh_raising(monkeypatch, exc)
+    with pytest.raises(RefreshRetryable) as caught:
+        auth.probe_refresh("rt-1", SCOPES)
+    assert type(caught.value) is RefreshRetryable and caught.value.__cause__ is exc
+
+
+def test_a_refused_scope_is_on_the_configuration_side(auth, answering):
+    answering((400, _body(error="invalid_scope")))
+    with pytest.raises(RefreshConfigError) as caught:
+        auth.probe_refresh("rt-1")
+    assert type(caught.value) is RefreshScopeError
+
+
+def test_a_refresh_answered_without_a_usable_token_leaves_none_in_service(signin_world, answering):
+    """google-auth takes a 200 whose access token is blank. The grant in
+    service must not keep it as a token that is good for an hour."""
+    world = signin_world
+    world.active("rt-1")
+    assert _load(world) is True and world.auth.credentials.token
+    endpoint = answering((200, _body(access_token="  ", expires_in=3600)))
+    with pytest.raises(RefreshRetryable):
+        world.auth.google_grant(force_refresh=True)
+    assert world.auth.credentials.token is None and world.auth.in_service
+    with pytest.raises(RefreshRetryable):
+        world.auth.google_grant()                        # asked again, not served from the blank one
+    assert endpoint.requests == 2
 
 
 def test_a_programmed_answer_is_given_at_the_token_endpoint_only(answering, no_network):
