@@ -47,6 +47,47 @@ def test_write_fsyncs_the_file_before_replacing_and_the_directory_after(tmp_path
     assert calls == ["fsync:file", "replace", "fsync:dir"]
 
 
+def _spy_what_is_synced(monkeypatch, path):
+    """At each fsync: the temp file's bytes, or the synced directory's identity."""
+    real_fsync = os.fsync
+    synced = []
+
+    def spy_fsync(fd):
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            synced.append(("dir", (st.st_dev, st.st_ino)))
+        else:
+            synced.append(("file", durable.tmp_path(path).read_bytes()))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(durable.os, "fsync", spy_fsync)
+    return synced
+
+
+def test_the_file_fsync_comes_after_the_whole_payload_and_the_dir_fsync_is_the_parent(
+        tmp_path, monkeypatch):
+    """A write fsynced before its bytes, or a sync of some other directory,
+    loses the payload or the rename on a crash."""
+    path = tmp_path / "store" / "f.json"
+    path.parent.mkdir()
+    payload = {"token": "rt", "v": 4}
+    synced = _spy_what_is_synced(monkeypatch, path)
+    durable.durable_write(path, payload)
+    parent = os.stat(path.parent)
+    assert synced == [("file", json.dumps(payload).encode("utf-8")),
+                      ("dir", (parent.st_dev, parent.st_ino))]
+
+
+def test_unlink_durably_fsyncs_the_parent_directory(tmp_path, monkeypatch):
+    path = tmp_path / "store" / "f.json"
+    path.parent.mkdir()
+    path.write_text("{}")
+    synced = _spy_what_is_synced(monkeypatch, path)
+    assert durable.unlink_durably(path) is True
+    parent = os.stat(path.parent)
+    assert synced == [("dir", (parent.st_dev, parent.st_ino))]
+
+
 @pytest.mark.parametrize("payload", [{"v": 4, "token": "rt"}, 7, ["a", 1]])
 def test_the_payload_is_written_as_json(tmp_path, payload):
     path = tmp_path / "f.json"
