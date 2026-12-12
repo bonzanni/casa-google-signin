@@ -238,7 +238,7 @@ def test_check_passes_on_a_fresh_copy_and_ignores_caches(vendored):
 
 
 def test_check_finds_one_changed_byte(vendored):
-    """M19a: an edit to a vendored file."""
+    """An edit to a vendored file."""
     repo, plugin = vendored
     target = plugin / "server" / "casa_google_signin" / "locks.py"
     data = bytearray(target.read_bytes())
@@ -250,7 +250,7 @@ def test_check_finds_one_changed_byte(vendored):
 
 
 def test_check_finds_an_added_file(vendored):
-    """M19b: a file added under a vendored root."""
+    """A file added under a vendored root."""
     repo, plugin = vendored
     (plugin / "tests" / "signin" / "test_signin_local.py").write_text("def test(): pass\n")
     result = vendor(repo, "check", str(plugin))
@@ -259,7 +259,7 @@ def test_check_finds_an_added_file(vendored):
 
 
 def test_check_finds_a_file_changed_together_with_its_manifest_line(vendored):
-    """M19c: the edit the plugin's offline test cannot see."""
+    """The edit the plugin's offline test cannot see."""
     repo, plugin = vendored
     target = plugin / "server" / "casa_google_signin" / "durable.py"
     target.write_text(target.read_text() + "\n# a local change\n")
