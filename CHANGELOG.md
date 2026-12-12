@@ -100,10 +100,13 @@
   also when the line cannot be written.
 - An `on_activate` hook that raises follows the same rule: the activation
   raises `ActivationHookFailed`, whose text is "the on_activate hook raised
-  <type>" and which chains nothing of the hook's exception, so setup's
+  <type>" and which carries nothing of the hook's exception, so setup's
   `unavailable`, the collect's message and the recovery's log line name the
   type alone. A failure of the library's own part of an activation keeps
   its text.
+- An activation whose `on_activate` raised runs `on_leave` (through the same
+  guarded path as every leave), so a plugin drops what its hook built before
+  it failed. The stored sign-in is kept, and the next call tries again.
 - `casa_google_signin.testing`: `world.interleave(point, run)` runs another
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and

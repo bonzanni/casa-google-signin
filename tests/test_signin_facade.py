@@ -603,6 +603,59 @@ def test_an_activate_hook_that_fails_is_named_by_its_type_alone(world, capsys, p
     assert "no text for this one" not in logged
 
 
+@pytest.mark.parametrize("how", ["recovery", "takeover"])
+def test_an_activate_hook_that_fails_half_way_is_followed_by_on_leave(world, how):
+    """The hook built part of the plugin's runtime and then raised. The
+    process is out of service, and `on_leave` runs after each such
+    activation, so the plugin drops what it built. The stored sign-in is
+    untouched, and the next call recovers once the hook works again."""
+    runtime, events, broken = {}, [], [True] if how == "recovery" else []
+
+    def build_runtime():
+        runtime["google"] = signin.auth.active_refresh_token
+        events.append("built")
+        if broken:
+            raise RuntimeError("half way")
+
+    def drop_runtime():
+        events.append("dropped")
+        runtime.clear()
+    world.active("rt-A")
+    signin = started(world, on_activate=build_runtime, on_leave=drop_runtime)
+    if how == "takeover":
+        signin.require()                                  # in service on rt-A
+        world.active("rt-B")                              # replaced by this same session
+        broken.append(True)
+        events.clear()
+    stored = world.files()
+
+    assert refusal(signin) == T.require_kept.format(account=OP)
+    # Each failed activation is followed by one leave: the recovery tries
+    # once; a takeover that fails leaves service, and its recovery tries again.
+    assert events == ["built", "dropped"] * (1 if how == "recovery" else 2)
+    assert runtime == {} and not signin.auth.in_service and signin.auth.credentials is None
+    assert world.files() == stored
+
+    broken.clear()
+    events.clear()
+    assert signin.require() is None and events == ["built"]
+    assert runtime == {"google": served_with(world, signin)}
+    assert served_with(world, signin) == ("rt-A" if how == "recovery" else "rt-B")
+
+
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
+def test_a_leave_hook_that_fails_after_a_failed_activation_is_logged_by_its_type(world, capsys, raises):
+    world.active("rt-A")
+    left = []
+    signin = started(world, on_activate=failing_activate_hook("KeyError", [True]),
+                     on_leave=failing_leave_hook(left, raises))
+    assert refusal(signin) == T.require_kept.format(account=OP)
+    assert left == ["left"] and not signin.auth.in_service
+    logged = capsys.readouterr().err
+    assert leave_hook_failed(raises) in logged and not_brought_into_service_line("KeyError") in logged
+    assert HOOK_TEXT not in logged
+
+
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
     """Two servers on one data directory, as Casa runs them: both serve the
     stored sign-in, and both move to the one that replaces it."""

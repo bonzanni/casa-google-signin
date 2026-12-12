@@ -84,7 +84,8 @@ class ActivationHookFailed(RuntimeError):
     """The plugin's `on_activate` hook raised. The text names the type of
     what it raised and nothing else: its text is whatever the plugin put
     there (a token included), so it reaches neither the agent nor the log,
-    as for `on_leave`. Nothing of the hook's exception is chained to it."""
+    as for `on_leave`. Nothing of the hook's exception travels with it,
+    neither as its cause nor as its context."""
 
     def __init__(self, kind: str):
         self.kind = kind

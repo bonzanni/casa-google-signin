@@ -63,7 +63,9 @@ built from.
 
 `on_activate` runs each time a sign-in comes into service, with the grant in
 place: the plugin builds there what it derives from the grant. If it raises,
-the process is not in service and nothing is reported as connected. It must
+the process is not in service, nothing is reported as connected, and
+`on_leave` runs, so the plugin drops whatever the hook built before it
+failed; the stored sign-in is kept, and the next call tries again. It must
 not call Google. `on_leave` runs each time the process stops serving, because
 the sign-in was erased, replaced by another session's, or is gone: the plugin
 drops there what it built. If it raises, the call or the erase that left

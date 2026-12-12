@@ -350,7 +350,7 @@ def test_a_failed_activation_hook_leaves_service(signin_world):
     # Only the type of what the hook raised leaves the activation: its text
     # is whatever the plugin put there, and none of it is chained along.
     assert str(failed.value) == "the on_activate hook raised RuntimeError"
-    assert failed.value.__cause__ is None and failed.value.__suppress_context__
+    assert failed.value.__cause__ is None and failed.value.__context__ is None
     auth = world.auth
     assert not auth.in_service and auth.credentials is None
     assert auth.active_refresh_token is None and auth.active_epoch is None

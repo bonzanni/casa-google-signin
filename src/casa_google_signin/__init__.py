@@ -51,8 +51,9 @@ class SignIn:
     `on_activate` runs each time a sign-in comes into service, inside the
     activation and with the grant already in place: the plugin builds there
     what it derives from the grant. If it raises, the process is not in
-    service and the sign-in is not reported as connected. It must not call
-    Google: an activation can run under the sign-in lock. `on_leave` runs
+    service, the sign-in is not reported as connected, and `on_leave` runs,
+    so the plugin drops whatever the hook built before it failed. It must
+    not call Google: an activation can run under the sign-in lock. `on_leave` runs
     each time the process stops serving (the sign-in was erased, replaced
     by another session's, or is gone), after the grant is out: the plugin
     drops there what it built. If it raises, the call or the erase that

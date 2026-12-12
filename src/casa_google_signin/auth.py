@@ -218,6 +218,11 @@ class GoogleAuth:
         # sign-in on the strength of it. It must not call Google: an
         # activation can run under the sign-in lock.
         self.on_activate = None
+        # Run instead of `deactivate` when `on_activate` raised: `Service`
+        # puts its `leave` here, which takes the process out of service and
+        # runs the plugin's `on_leave` the way every leave does, so a hook
+        # that built half of the runtime gets to drop it.
+        self.leave_after_failed_activation = None
         self._user_email: str | None = None
         self._client_id: str | None = None
         self._client_secret: str | None = None
@@ -406,7 +411,9 @@ class GoogleAuth:
         one.
 
         The process is in service only once the hook has returned. A hook
-        that raises leaves it out of service, and ActivationHookFailed
+        that raises leaves it out of service (through
+        `leave_after_failed_activation`, which runs the plugin's `on_leave`
+        when a `Service` set it), and ActivationHookFailed
         reaches the caller, naming the type of what the hook raised and
         nothing else: a sign-in whose runtime could not be built is not
         connected, and its flow must not be acked. What is not an Exception
@@ -421,17 +428,22 @@ class GoogleAuth:
         self._active_generation = cred.generation
         self._active_epoch = active_epoch
         if self.on_activate is not None:
+            failed = None
             try:
                 self.on_activate()
             except Exception as exc:
-                # The plugin's failure, raised on as its type alone: every
-                # caller puts an activation failure's text in a log line or
-                # an answer, and the hook's text is the plugin's to keep.
-                self.deactivate()
-                raise ActivationHookFailed(type(exc).__name__) from None
+                failed = type(exc).__name__
             except BaseException:
                 self.deactivate()
                 raise
+            if failed is not None:
+                # The plugin's failure, raised on as its type alone and
+                # outside the handler, so nothing of the hook's exception
+                # travels with it: every caller puts an activation failure's
+                # text in a log line or an answer, and the hook's text is
+                # the plugin's to keep.
+                (self.leave_after_failed_activation or self.deactivate)()
+                raise ActivationHookFailed(failed)
         self._in_service = True
 
     def deactivate(self) -> None:
