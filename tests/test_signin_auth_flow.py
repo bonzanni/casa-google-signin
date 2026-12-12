@@ -22,6 +22,7 @@ What the rules here protect, and why a wrong one is silent:
 import dataclasses
 import json
 import time
+import urllib.parse
 from unittest.mock import MagicMock
 
 import pytest
@@ -63,6 +64,14 @@ def reconcile(world, auth=None, notify=False):
         return reconcile_stage(auth or world.auth, world.cb, notify)
 
 
+def returned_state(out: dict) -> str:
+    """The OAuth state the link `start` returned carries, as the browser
+    sends it to Google."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(out["auth_url"]).query, strict_parsing=True)
+    state, = query["state"]
+    return state
+
+
 def notices(world) -> list[dict]:
     return world.raw("notices")["notices"] if NOTICE_NAME in world.files() else []
 
@@ -102,7 +111,7 @@ def test_start_mints_a_state_at_casa_and_returns_the_link(signin_world):
     world = signin_world
     out = start(world.auth, world.cb)
     (state, meta), = world.casa.mints
-    assert len(state) >= 32 and f"state={state}" in out["auth_url"]
+    assert len(state) >= 32 and returned_state(out) == state
     assert out["auth_url"].startswith("https://accounts.google.com/o/oauth2/auth?")
     assert out["redirect_uri"] == world.casa.redirect_uri          # read from Casa, never derived
     assert out["instructions"] == T.link_instructions
@@ -165,9 +174,13 @@ def test_a_started_link_that_is_used_connects(signin_world):
     """The whole path on the real pieces: a link made by `start`, the
     browser coming back, the collect."""
     world = signin_world
-    start(world.auth, world.cb)
+    out = start(world.auth, world.cb)
     (state, _meta), = world.casa.mints
-    flow, = world.casa.waiting()
+    assert returned_state(out) == state
+    # The browser comes back with the state the link carries: its hash is
+    # the name Casa files the result under.
+    flow = state_hash(returned_state(out))
+    assert world.casa.waiting() == [flow]
     world.google.code("code-1", "rt-1", OP, SCOPES)
     world.casa.redirect(flow, [["code", "code-1"], ["scope", " ".join(SCOPES)]])
     out = world.collect()
