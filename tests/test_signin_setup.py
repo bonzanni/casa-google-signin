@@ -781,6 +781,48 @@ def test_setup_compares_the_whole_record_before_it_makes_a_link(world, key):
     assert refreshed(world) == ["rt-A"] * 3               # the recovery, the probe, the probe again
 
 
+@pytest.mark.parametrize("key", ["refresh_token", "owner-address", "owner-address-letter-case"])
+def test_setup_makes_no_link_over_a_record_whose_token_or_owner_alone_changed(world, key):
+    """Setup found the stored sign-in dead and decided on a link. Before it
+    holds the lock, that one key of the record changes and nothing else.
+    What Google said was said of another token, or of a record of another
+    address: the decision is taken again on the record that is stored."""
+    service = serving(world)
+    world.google.kill("rt-A")
+    world.google.issue("rt-B", OP, client=CLIENT, scopes=SCOPES)
+    before = asked(world)
+    changed = {"refresh_token": "rt-B", "owner-address": JO,
+               "owner-address-letter-case": "Operator@Example.COM"}[key]
+
+    def rewrite():
+        raw = world.raw("active")
+        if key == "refresh_token":
+            raw["refresh_token"] = changed
+        else:
+            raw["owner"]["address"] = changed
+        (world.dir / ACTIVE_NAME).write_text(json.dumps(raw))
+    with Meanwhile(world).at_lock(1, rewrite):              # in service: the first lock is the link's
+        result = service.setup()
+
+    if key == "refresh_token":
+        # A working sign-in is stored now: no link, and it is the one in service.
+        assert result == already_connected() and nothing_made(world)
+        assert refreshed(world, before) == ["rt-A", "rt-B"]
+        assert world.call(service.auth) == "rt-B"
+    elif key == "owner-address":
+        # Another session's now: named, and never asked about.
+        assert result == link(world, T.other_session_address.format(address=JO, configured=OP),
+                              status="reauthorization_needed")
+        assert refreshed(world, before) == ["rt-A"]
+    else:
+        # This session's still, and dead still: the same link, after asking again.
+        assert result == link(world, T.setup_dead.format(detail=DEAD),
+                              status="reauthorization_needed")
+        assert refreshed(world, before) == ["rt-A", "rt-A"]
+    assert made(world) == handed_over(world) == (0 if key == "refresh_token" else 1)
+    assert lock_is_free(world)
+
+
 def test_a_sign_in_that_finished_before_the_link_is_made_holds_it_back(world):
     """Nothing was stored and nothing was waiting when setup decided.
     Before it holds the lock, another process's sign-in reaches the stage

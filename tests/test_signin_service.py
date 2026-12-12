@@ -999,19 +999,29 @@ def test_settle_answers_changed_when_only_the_scopes_changed(world):
     assert not service.in_service
 
 
-@pytest.mark.parametrize("key", ["flow", "generation", "account", "scopes", "epoch", "owner",
-                                 "committed_ts"])
+@pytest.mark.parametrize("key", ["refresh_token", "flow", "generation", "account", "scopes",
+                                 "epoch", "owner-address", "owner-address-letter-case",
+                                 "owner-client", "committed_ts"])
 def test_settle_compares_every_stored_key(world, key):
+    """One key differs and nothing else, the refresh token and the owner's
+    address among them: a probe that answered for another token, or a
+    record of another address, says nothing about the stored one. An
+    address is stored as it was written, so its letter case alone is a
+    difference too."""
     import dataclasses
     world.active("rt-A")
     service = world.service()
     stored = service.stored()
-    other = {"flow": "0" * 64, "generation": stored.generation + 1, "account": JO,
-             "scopes": SCOPES[:-1], "epoch": 9, "owner": Owner(OP, "client-other"),
+    activations, before = count_activations(service.auth), asked(world)
+    other = {"refresh_token": "rt-other", "flow": "0" * 64, "generation": stored.generation + 1,
+             "account": JO, "scopes": SCOPES[:-1], "epoch": 9,
+             "owner-address": Owner(JO, CLIENT),
+             "owner-address-letter-case": Owner("Operator@Example.COM", CLIENT),
+             "owner-client": Owner(OP, "client-other"),
              "committed_ts": stored.committed_ts + 1}[key]
-    earlier = dataclasses.replace(stored, **{key: other})
+    earlier = dataclasses.replace(stored, **{key.split("-")[0]: other})
     assert service.settle(earlier, live=True) == Settled(Settle.CHANGED, stored)
-    assert not service.in_service
+    assert not service.in_service and activations == [] and refreshed(world, before) == []
 
 
 @pytest.mark.parametrize("failure", ANY_FAILURE, ids=KIND_OF_FAILURE)
