@@ -7,6 +7,7 @@ edited in a plugin fails check 1, a file added fails check 2. A file edited
 together with its manifest line passes both; only the plugin CI's check
 against the release tag (`tools/vendor.py check`) catches that.
 """
+import dataclasses
 import hashlib
 import importlib.metadata
 import re
@@ -46,13 +47,17 @@ def _manifest(home) -> dict[str, str]:
     return entries
 
 
-def _files_under(root, prefix: str) -> set[str]:
+def _files_under(home, root, prefix: str) -> set[str]:
+    """Files inside a cache directory are left out; a file called
+    __pycache__ is content. A .pyc anywhere else is left out in the
+    library's own tree, as the manifest writer does, and counted in a
+    plugin's copy."""
     out = set()
     for path in root.rglob("*"):
         rel = path.relative_to(root)
-        # Only files inside a cache directory are left out: a file called
-        # __pycache__, or a .pyc anywhere else, is content.
         if any(part in _CACHE_DIRS for part in rel.parts[:-1]):
+            continue
+        if not home.in_plugin and path.suffix == ".pyc":
             continue
         if path.is_file():
             out.add(prefix + rel.as_posix())
@@ -69,24 +74,30 @@ def test_every_manifest_line_names_a_file_that_hashes_as_stated(signin_home):
 
 
 def test_no_file_is_missing_from_the_manifest(signin_home):
-    present = (_files_under(signin_home.package, PACKAGE_PREFIX)
-               | _files_under(signin_home.tests, TESTS_PREFIX))
+    present = (_files_under(signin_home, signin_home.package, PACKAGE_PREFIX)
+               | _files_under(signin_home, signin_home.tests, TESTS_PREFIX))
     present.discard(PACKAGE_PREFIX + "SHA256SUMS")
     assert sorted(present - set(_manifest(signin_home))) == []
 
 
-def test_only_files_inside_a_cache_directory_are_left_out(tmp_path):
+@pytest.mark.parametrize("in_plugin", [False, True])
+def test_only_files_inside_a_cache_directory_are_left_out(signin_home, tmp_path, in_plugin):
     """Only files inside a __pycache__ or .pytest_cache directory are caches;
-    a file named like one, or a .pyc anywhere else, is content the manifest
-    must list."""
-    (tmp_path / "__pycache__").write_bytes(b"x")
-    (tmp_path / "sub" / ".pytest_cache").mkdir(parents=True)
-    (tmp_path / "sub" / ".pytest_cache" / "v").write_bytes(b"x")
-    (tmp_path / "sub" / "__pycache__").mkdir()
-    (tmp_path / "sub" / "__pycache__" / "m.cpython-311.pyc").write_bytes(b"x")
-    (tmp_path / "sub" / "m.py").write_bytes(b"x")
-    (tmp_path / "sub" / "x.pyc").write_bytes(b"x")
-    assert _files_under(tmp_path, "p/") == {"p/__pycache__", "p/sub/m.py", "p/sub/x.pyc"}
+    a file named like one is content the manifest must list. A .pyc outside
+    __pycache__ is left out in the library's own tree, as the manifest writer
+    leaves it out, and counted in a plugin's copy, which must hold exactly
+    the release."""
+    home = dataclasses.replace(signin_home, vendor=tmp_path / "vendor" if in_plugin else None)
+    root = tmp_path / "root"
+    (root / "sub" / ".pytest_cache").mkdir(parents=True)
+    (root / "__pycache__").write_bytes(b"x")
+    (root / "sub" / ".pytest_cache" / "v").write_bytes(b"x")
+    (root / "sub" / "__pycache__").mkdir()
+    (root / "sub" / "__pycache__" / "m.cpython-311.pyc").write_bytes(b"x")
+    (root / "sub" / "m.py").write_bytes(b"x")
+    (root / "sub" / "x.pyc").write_bytes(b"x")
+    expected = {"p/__pycache__", "p/sub/m.py"} | ({"p/sub/x.pyc"} if in_plugin else set())
+    assert _files_under(home, root, "p/") == expected
 
 
 def test_the_version_is_the_version_file(signin_home):
