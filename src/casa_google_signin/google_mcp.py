@@ -49,7 +49,7 @@ the call raises ConfirmationRequired with the choices Google offered.
 
 The bearer of the call never reaches a text. Google or the SDK can quote the
 access token a call was made with, so every text of theirs that goes into an
-exception has that exact value replaced by `PLACEHOLDER`: the text of an
+exception has that exact value replaced by `AccessToken.PLACEHOLDER`: the text of an
 error result, what the SDK raised, the detail of a refusal, and each choice
 of a prompt. A result is returned as Google gave it. What a failed refresh
 says goes into the sentence as it is, and the refresh error does not travel
@@ -70,6 +70,7 @@ from mcp_types import (HEADER_MISMATCH, INVALID_PARAMS, INVALID_REQUEST, METHOD_
                        UNSUPPORTED_PROTOCOL_VERSION, ElicitResult, ErrorData,
                        InputRequiredResult)
 
+from .access_token import AccessToken
 from .config import PluginConfig
 from .errors import (ConfirmationRequired, GoogleQuotaExceeded, GoogleSignInNeeded,
                      GoogleToolError, GoogleUnavailable, GoogleWriteUnconfirmed,
@@ -90,9 +91,6 @@ _ANSWERS = {"once": "ALLOW_ONCE", "always": "ALLOW_TOOL_ALWAYS"}
 
 # Never shown to anyone: the SDK stops on it without sending anything.
 _NOT_ANSWERED = "This call may not answer Google's confirmation."
-
-# What stands in a text where Google or the SDK quoted the call's bearer.
-PLACEHOLDER = "<Google access token>"
 
 # The JSON-RPC error codes that say a request was not run: the four of
 # JSON-RPC for a request that never reached the tool, and the protocol's own
@@ -206,7 +204,7 @@ def _without(token: str, text: str) -> str:
     that handed out no token leaves nothing to replace."""
     if not isinstance(token, str) or not token:
         return text
-    return text.replace(token, PLACEHOLDER)
+    return text.replace(token, AccessToken.PLACEHOLDER)
 
 
 def _ok(exchange: _Exchange) -> bool:

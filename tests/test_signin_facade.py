@@ -9,6 +9,7 @@ drops in `on_leave`.
 These tests build the object as a plugin does, on the test world's
 directories, and use nothing but its public members.
 """
+import datetime
 import fcntl
 import json
 import os
@@ -20,9 +21,10 @@ from types import SimpleNamespace
 import pytest
 
 import casa_google_signin
-from casa_google_signin import SignIn, casa_broker
+from casa_google_signin import AccessToken, SignIn, casa_broker
 from casa_google_signin.casa_callback import CasaCallback
-from casa_google_signin.errors import ActivationHookFailed, NotConnected
+from casa_google_signin.errors import (ActivationHookFailed, GoogleSignInNeeded,
+                                       GoogleUnavailable, NotConnected)
 from casa_google_signin.google_mcp import GoogleMcp
 from casa_google_signin.locks import collect_lock, held
 from casa_google_signin.service import Service
@@ -331,6 +333,178 @@ def test_the_google_client_takes_the_plugins_configuration_and_a_timeout(world):
     assert signin.google_mcp(timeout=5.0)._timeout == 5.0
     with pytest.raises(TypeError):
         signin.google_mcp(5.0)
+
+
+# ── The access token ─────────────────────────────────────────────────────────
+
+def refreshes_during(world, call) -> int:
+    """How many times Google was asked for a refresh while `call()` ran."""
+    before = len(world.google.refreshes)
+    try:
+        call()
+    finally:
+        asked = len(world.google.refreshes) - before
+    return asked
+
+
+def test_the_access_token_is_the_one_of_the_grant_in_service(world):
+    """Wrapped: the value comes out through `reveal()` alone. A second call
+    gives the same token without asking Google again."""
+    world.active("rt-A")
+    signin = started(world)
+    signin.require()
+    token = signin.access_token()
+    assert type(token) is AccessToken and str(token) == "<Google access token>"
+    assert world.google.behind(token.reveal()) == "rt-A"
+    assert token.reveal() == signin.auth.google_grant()[0]
+    again = []
+    assert refreshes_during(world, lambda: again.append(signin.access_token())) == 0
+    assert again[0].reveal() == token.reveal() and again[0] is not token
+
+
+def test_the_access_token_runs_the_check_every_product_tool_starts_with(world):
+    """So the first call of a process brings the stored sign-in into
+    service, exactly as `require()` does."""
+    world.active("rt-A")
+    signin = started(world)
+    assert not signin.auth.in_service
+    assert world.google.behind(signin.access_token().reveal()) == "rt-A"
+    assert signin.auth.in_service
+
+
+def test_no_access_token_with_nothing_stored(world):
+    signin = started(world)
+    for refresh in (False, True):
+        with pytest.raises(NotConnected) as refused:
+            signin.access_token(refresh=refresh)
+        assert str(refused.value) == T.require_not_connected
+    assert world.google.refreshes == []
+
+
+def test_no_access_token_after_another_session_erased_everything(world):
+    """The grant this process serves with is still good at Google, and the
+    process still holds it: the check is what refuses."""
+    world.active("rt-A")
+    signin = started(world)
+    assert world.google.behind(signin.access_token().reveal()) == "rt-A"
+    other = world.restart()
+    assert world.erase(keep_sign_in=False, auth=other)["erasure"] == "complete"
+    before = len(world.google.refreshes)
+    with pytest.raises(NotConnected) as refused:
+        signin.access_token()
+    assert str(refused.value) == T.require_not_connected
+    assert len(world.google.refreshes) == before and not signin.auth.in_service
+    with pytest.raises(NotConnected):
+        signin.access_token(refresh=True)
+    assert len(world.google.refreshes) == before
+
+
+def test_no_access_token_from_another_sessions_sign_in(world):
+    """Stored by a session configured with another address: this one never
+    asks Google with it, and its own grant is out of service."""
+    world.active("rt-A")
+    signin = started(world)
+    signin.require()
+    mine = world.auth
+    theirs = world.configure("b@example.com")
+    world.active("rt-B", owner=theirs.owner)
+    world.auth = mine
+    before = len(world.google.refreshes)
+    with pytest.raises(NotConnected) as refused:
+        signin.access_token()
+    assert str(refused.value) == signin.service.other_session(signin.service.stored())
+    assert "b@example.com" in str(refused.value)
+    with pytest.raises(NotConnected):
+        signin.access_token(refresh=True)
+    assert len(world.google.refreshes) == before
+    assert ("rt-B", CLIENT) not in world.google.refreshes
+
+
+def test_an_expired_access_token_is_refreshed_once(world):
+    world.active("rt-A")
+    signin = started(world)
+    first = signin.access_token().reveal()
+    signin.auth.credentials.expiry = datetime.datetime(2020, 1, 1)
+    second = []
+    assert refreshes_during(world, lambda: second.append(signin.access_token().reveal())) == 1
+    assert second[0] != first and world.google.behind(second[0]) == "rt-A"
+    assert refreshes_during(world, signin.access_token) == 0
+
+
+def test_a_refresh_can_be_asked_for(world):
+    """Once, after Google answered 401 to the token: another value."""
+    world.active("rt-A")
+    signin = started(world)
+    first = signin.access_token().reveal()
+    second = []
+    assert refreshes_during(
+        world, lambda: second.append(signin.access_token(refresh=True).reveal())) == 1
+    assert second[0] != first and world.google.behind(second[0]) == "rt-A"
+    assert signin.access_token().reveal() == second[0]
+
+
+def test_refresh_is_named(world):
+    signin = started(world)
+    with pytest.raises(TypeError):
+        signin.access_token(True)
+
+
+def test_a_refresh_of_a_grant_google_ended_says_to_sign_in_again(world):
+    world.active("rt-A")
+    signin = started(world)
+    first = signin.access_token()
+    world.google.kill("rt-A")
+    assert signin.access_token().reveal() == first.reveal()      # not asked: still in its hour
+    with pytest.raises(GoogleSignInNeeded) as refused:
+        signin.access_token(refresh=True)
+    assert str(refused.value).startswith(T.mcp_dead.split("{detail}")[0])
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__ is True
+
+
+def test_a_refresh_google_cannot_be_reached_for_says_to_try_later(world):
+    world.active("rt-A")
+    signin = started(world)
+    signin.access_token()
+    world.google.unreachable("rt-A")
+    with pytest.raises(GoogleUnavailable) as refused:
+        signin.access_token(refresh=True)
+    assert str(refused.value).startswith(T.mcp_refresh_later.split("{detail}")[0])
+    world.google.unreachable("rt-A", down=False)
+    assert world.google.behind(signin.access_token(refresh=True).reveal()) == "rt-A"
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_no_access_token_from_a_grant_that_lacks_a_configured_scope(world, refresh):
+    """Refused before Google is asked for anything: Google would refuse the
+    transfer, and the agent needs the instruction to grant access again."""
+    world.active("rt-A", scopes=SCOPES[:-1])
+    signin = started(world)
+    signin.require()                                     # in service, with what was granted
+    assert signin.auth.in_service
+    before = len(world.google.refreshes)
+    with pytest.raises(GoogleSignInNeeded) as refused:
+        signin.access_token(refresh=refresh)
+    assert str(refused.value) == T.mcp_permissions
+    assert len(world.google.refreshes) == before
+
+
+def test_the_access_token_is_not_kept_by_the_facade(world):
+    """Each call wraps the grant's value anew; the object holds nothing
+    that outlives the caller's own reference."""
+    import gc
+
+    from casa_google_signin import access_token as module
+
+    def kept(value) -> int:
+        gc.collect()
+        return list(module._VALUES.values()).count(value)
+    world.active("rt-A")
+    signin = started(world)
+    token = signin.access_token()
+    value = token.reveal()
+    assert kept(value) == 1
+    del token
+    assert kept(value) == 0
 
 
 # ── The tool call being served ───────────────────────────────────────────────
@@ -711,9 +885,10 @@ def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
 # ── What the package offers by name ──────────────────────────────────────────
 
 def test_the_package_names_what_a_plugin_builds_and_catches():
-    from casa_google_signin import config, errors, google_mcp
+    from casa_google_signin import access_token, config, errors, google_mcp
     for name, home in [("PluginConfig", config), ("ToolNames", config), ("McpConfig", config),
                        ("EraseConfig", config), ("Texts", config), ("GoogleMcp", google_mcp),
+                       ("AccessToken", access_token),
                        ("NotConnected", errors), ("SignInUnreadable", errors),
                        ("ConfirmationRequired", errors), ("GoogleSignInNeeded", errors),
                        ("GoogleQuotaExceeded", errors), ("GoogleUnavailable", errors),
