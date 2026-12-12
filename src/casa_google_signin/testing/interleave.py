@@ -70,6 +70,13 @@ raises at the point never returns, so nothing runs after it; code under test
 that takes the error for an answer and carries on would otherwise pass a
 test in which the other session never ran. `selected` says the point was
 reached, `acted` that the other operation ran there.
+
+The same holds when the block is left by an exception before the other
+operation ran: the block fails, with that exception as the cause, so a
+`pytest.raises` around the block cannot pass on an order that did not
+happen. A test that expects the operation to raise catches it inside the
+block. An exception that leaves the block after the other operation ran goes
+through unchanged.
 """
 from __future__ import annotations
 
@@ -315,8 +322,18 @@ class Interleave(_Listener):
         self._stop_listening()
         if self._error is not None:
             raise self._error
-        if exc_type is None and not self.acted:
+        if self.acted:
+            return False
+        if exc_type is None:
             raise AssertionError(self._never_acted())
+        # Left by an exception before the other operation ran: a
+        # `pytest.raises` outside the block would pass on an order that did
+        # not happen. The exception is the cause. A stop of the run (not an
+        # Exception) goes through as it is.
+        if issubclass(exc_type, Exception):
+            raise AssertionError(
+                f"{self._never_acted()}; the block was left by {exc_type.__name__} first "
+                "(an operation expected to raise is caught inside the block)") from exc
         return False
 
 

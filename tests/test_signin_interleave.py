@@ -18,6 +18,7 @@ from google.oauth2.credentials import Credentials
 from casa_google_signin import casa_broker, durable, erasure, token_store
 from casa_google_signin.auth import TOKEN_URI
 from casa_google_signin.auth_flow import start
+from casa_google_signin.errors import NotConnected
 from casa_google_signin.locks import collect_lock, held
 from casa_google_signin.testing import interleave
 from casa_google_signin.testing.example import EXAMPLE_CONFIG
@@ -71,13 +72,15 @@ def test_with_after_a_call_that_fails_at_the_point_fails_the_block(signin_world)
     assert there.selected and not there.acted and there.reached == 1
 
 
-def test_with_after_a_failure_of_the_code_under_test_is_still_the_one_reported(signin_world):
+def test_with_after_a_failure_at_the_point_is_reported_as_the_cause(signin_world):
     world = signin_world
-    with pytest.raises(OSError, match="Input/output error"):
+    with pytest.raises(AssertionError, match="'write' was reached.*did not return.*OSError") as failed:
         with world.patched(os, "replace", disk_error):
             with world.interleave("write", lambda: None, after=True):
                 with collect_lock(world.dir):
                     world.store.bump_epoch()
+    assert isinstance(failed.value.__cause__, OSError)
+    assert str(failed.value.__cause__) == "[Errno 5] Input/output error"
 
 
 def test_it_runs_once_however_often_the_point_is_reached_again(signin_world):
@@ -217,9 +220,46 @@ def test_a_point_that_is_never_reached_fails_the_test(signin_world):
 
 def test_a_failure_of_the_code_under_test_is_not_hidden_by_that(signin_world):
     world = signin_world
-    with pytest.raises(RuntimeError, match="the code under test"):
+    with pytest.raises(AssertionError, match="'lock' was reached 0 time.*RuntimeError") as failed:
         with world.interleave("lock", lambda: None):
             raise RuntimeError("the code under test")
+    assert isinstance(failed.value.__cause__, RuntimeError)          # reported, as the cause
+    assert str(failed.value.__cause__) == "the code under test"
+
+
+def test_a_block_left_by_an_exception_before_the_other_operation_ran_fails(signin_world):
+    """The operation raises before the point is reached. A test that
+    expects that exception outside the block would pass without the order
+    it names: the block fails instead, with the exception as its cause. A
+    test that expects the operation to raise catches it inside the block."""
+    world = signin_world
+    service = world.service()                             # nothing is stored: no refresh comes
+    ran = []
+    with pytest.raises(AssertionError, match="'refresh' was reached 0 time") as failed:
+        with pytest.raises(NotConnected):
+            with world.interleave("refresh", lambda: ran.append("erase")):
+                service.require()
+    assert isinstance(failed.value.__cause__, NotConnected)
+    assert ran == []
+
+
+def test_an_exception_after_the_other_operation_ran_leaves_the_block_as_it_is(signin_world):
+    world = signin_world
+    with pytest.raises(RuntimeError, match="the code under test") as raised:
+        with world.interleave("epoch", lambda: bump(world)) as there:
+            world.store.epoch()
+            raise RuntimeError("the code under test")
+    assert there.acted and raised.value.__cause__ is None
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_a_stop_of_the_run_leaves_the_block_as_it_is(signin_world, stop):
+    """Not a failure of the test: the run being stopped goes through as it
+    is, whether or not the other operation ran."""
+    world = signin_world
+    with pytest.raises(stop):
+        with world.interleave("lock", lambda: None):
+            raise stop()
 
 
 def test_what_the_other_operation_raises_reaches_the_test_not_the_interrupted_code(signin_world):
