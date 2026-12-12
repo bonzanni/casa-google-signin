@@ -19,6 +19,7 @@ Four things are pinned:
 """
 import hashlib
 import json
+import math
 import re
 import shutil
 from pathlib import Path
@@ -46,6 +47,7 @@ SCOPES = EXAMPLE_CONFIG.scopes
 ABSENT = "absent"
 RECORD = "a v4 record"
 _FLOW = re.compile(r"[0-9a-f]{64}")
+_DISPOSITION = re.compile(r"\S+")     # as the notice reader takes it: no whitespace
 _FILES = (ACTIVE_NAME, STAGED_NAME, NOTICE_NAME, EPOCH_NAME, LOCK_NAME)
 NOTICE = "a notice"                 # each entry of the notice file's list
 META = "a link meta"                # each entry of link-meta.json
@@ -108,7 +110,7 @@ def _lower(value) -> bool:
 
 
 def _positive_float(value) -> bool:
-    return type(value) is float and value > 0
+    return type(value) is float and math.isfinite(value) and value > 0
 
 
 def _epoch_shape(value) -> str | None:
@@ -173,7 +175,7 @@ def _shape(where, key, value):
         return "list of 1 or more notices" if whole else None
     if key == "key":
         flow, _, disposition = value.partition(":") if isinstance(value, str) else ("", "", "")
-        if not _FLOW.fullmatch(flow) or not disposition:
+        if not _FLOW.fullmatch(flow) or not _DISPOSITION.fullmatch(disposition):
             return None
         return "<flow>:connected" if disposition == "connected" else "<flow>:<another disposition>"
     if key == "offered":
@@ -249,10 +251,53 @@ def test_the_classifier_has_no_word_for_what_the_table_does_not_list():
         (NOTICE, "key", "short:connected"), (NOTICE, "offered", "0"), (NOTICE, "offered", False),
         (META, "kind", "other-oauth"), (META, "v", 1), (EPOCH_NAME, None, b"12\n"),
         (EPOCH_NAME, None, b"0x0c"), (EPOCH_NAME, None, b"012"), (LOCK_NAME, None, b"1"),
+        # Values the readers refuse, though each looks like a listed shape.
+        (ACTIVE_NAME, "generation", float("inf")), (ACTIVE_NAME, "generation", float("nan")),
+        (ACTIVE_NAME, "committed_ts", float("inf")), (STAGED_NAME, "generation", float("inf")),
+        (STAGED_NAME, "staged_ts", float("inf")), (NOTICE, "key", f"{flow}:wrong account"),
+        (NOTICE, "key", f"{flow}:connected "), (NOTICE, "key", f"{flow}:a\tb"), (NOTICE, "key", f"{flow}:"),
     ]:
         assert shape_of(where, key, value) not in SHAPES.get((where, key), set()), (where, key, value)
     assert shape_of(ACTIVE_NAME, "account", ABSENT) == ABSENT
     assert shape_of(EPOCH_NAME, None, b"7") not in SHAPES[(EPOCH_NAME, None)]
+
+
+# A value of every kind the readers tell apart, for the test below.
+_FLOW_EXAMPLE = "ab" * 32
+_PROBES = (
+    None, True, False, 0, 1, 4, 2, 12, -1, 0.0, -1.0, 1800000010.0, float("inf"), float("-inf"),
+    float("nan"), "", " ", "x", "a b", "A@example.com", A, f" {A} ", _FLOW_EXAMPLE,
+    _FLOW_EXAMPLE.upper(), f"{_FLOW_EXAMPLE}:connected", f"{_FLOW_EXAMPLE}:wrong_account",
+    f"{_FLOW_EXAMPLE}:wrong account", f"{_FLOW_EXAMPLE}: connected", f"{_FLOW_EXAMPLE}:a:b",
+    f"{EXAMPLE_CONFIG.slug}-oauth", [], ["openid"], [""], ["openid", 1], {},
+    {"address": A, "client": CLIENT}, {"address": " ", "client": CLIENT}, {"address": A, "client": ""},
+    {"disposition": "wrong_account", "message": "m", "account": None},
+    {"disposition": "wrong_account", "message": "m", "account": B},
+    {"disposition": "wrong_account", "message": "m", "account": ""},
+)
+
+
+def _readers():
+    """(where, a golden record of that kind, whether the reader reads it)."""
+    notice = _golden("erased", NOTICE_NAME)["notices"][0]
+    yield ACTIVE_NAME, _golden("fresh", ACTIVE_NAME), lambda raw: records.parse_active(raw) is not None
+    yield STAGED_NAME, _golden("staged", STAGED_NAME), lambda raw: records.parse_staged(raw) is not None
+    yield NOTICE, notice, lambda raw: len(records.parse_notices({"v": 4, "notices": [raw]})) == 1
+    yield META, _link_metas()[0], lambda raw: records.parse_link_meta(raw, EXAMPLE_CONFIG.slug) is not None
+
+
+def test_the_classifier_is_no_laxer_than_the_readers():
+    """Every value the table files under a listed shape is one the reader
+    reads: one key of a golden record at a time is swapped for each probe,
+    and a record whose every key keeps a listed shape must still be read."""
+    for where, golden, reads in _readers():
+        assert reads(golden), where
+        for key in _keys(where):
+            for value in _PROBES:
+                record = {**golden, key: value}
+                if all(shape_of(where, k, record.get(k, ABSENT)) in SHAPES[(where, k)]
+                       for k in _keys(where)):
+                    assert reads(record), (where, key, value)
 
 
 # ── Each golden directory is still what it was ───────────────────────────────
