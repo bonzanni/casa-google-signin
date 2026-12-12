@@ -64,6 +64,32 @@ _UNEXPANDED = re.compile(r"\$\{[A-Z_][A-Z0-9_]*\}")
 # positive evidence that it is dead.
 _CREDENTIAL_DEAD_CODES = frozenset({"invalid_grant", "invalid_token"})
 
+
+def _server_side(status: int | None) -> bool:
+    """An answer that says nothing about the grant: the endpoint was busy or
+    failing, whatever its body says."""
+    return status is not None and (status == 429 or status >= 500)
+
+
+def _grant_refused(status: int | None, code: str) -> bool:
+    """Google's definite refusal of the grant itself: a 4xx answer whose
+    error code names the grant. The only answer that removes anything."""
+    return status is not None and 400 <= status < 500 and code in _CREDENTIAL_DEAD_CODES
+
+
+class _Answered:
+    """google-auth's transport, keeping the HTTP status of the last answer
+    it received: google-auth's RefreshError does not carry the status."""
+
+    def __init__(self):
+        self._transport = AuthRequest()
+        self.status: int | None = None
+
+    def __call__(self, *args, **kwargs):
+        response = self._transport(*args, **kwargs)
+        self.status = response.status
+        return response
+
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]*")
 
 
@@ -395,18 +421,20 @@ class GoogleAuth:
 
     def _refresh_in_place(self, credentials: Credentials) -> None:
         """Refresh `credentials`; a failure is raised as one of three kinds."""
+        transport = _Answered()
         try:
-            credentials.refresh(AuthRequest())
+            credentials.refresh(transport)
         except RefreshError as exc:
             # google-auth marks the error retryable when the token endpoint
             # answered with a retryable status or code, after its own
-            # retries. Calling that dead would delete a working refresh
+            # retries; it leaves a 502 unmarked, so the status is judged
+            # here too. Calling either dead would delete a working refresh
             # token over an outage. getattr: an exception without the
-            # attribute is judged by its code alone.
-            if getattr(exc, "retryable", False):
+            # attribute is judged by the status and its code alone.
+            if getattr(exc, "retryable", False) or _server_side(transport.status):
                 raise RefreshRetryable(str(exc)) from exc
             code = _refresh_error_code(exc)
-            if code in _CREDENTIAL_DEAD_CODES:
+            if _grant_refused(transport.status, code):
                 raise RefreshTerminal(str(exc)) from exc
             if code == "invalid_scope":
                 raise RefreshScopeError(str(exc)) from exc

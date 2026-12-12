@@ -3,9 +3,12 @@
 The fake sits at the two boundaries the library reaches Google's accounts
 through, so the library's own code runs unchanged above it:
 
-- `google.oauth2.credentials.Credentials.refresh`, which every refresh of a
-  stored grant goes through. It is answered from the credentials' own
-  refresh token and client ID, with the errors google-auth itself raises.
+- google-auth's HTTP transport (`google.auth.transport.requests.Request`),
+  which every refresh of a stored grant is sent through. A refresh is
+  answered from the refresh token and client ID it posts, with the status
+  and body Google's token endpoint answers, so google-auth's own parsing and
+  the library's classification both run above it. A grant Google cannot be
+  reached for fails in the transport, as a connection does.
 - `urllib.request.urlopen`, for the code exchange (a POST to the token
   endpoint) and the userinfo request (a GET). Any other URL goes on to
   whatever `urlopen` was installed before, which under the `no_network`
@@ -21,7 +24,6 @@ network guard, which fails the test.
 """
 from __future__ import annotations
 
-import datetime
 import io
 import json
 import urllib.error
@@ -29,9 +31,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from google.auth import _helpers
-from google.auth.exceptions import RefreshError
-from google.oauth2.credentials import Credentials
+from google.auth.exceptions import TransportError
+from google.auth.transport.requests import Request as AuthRequest
 
 from ..auth import TOKEN_URI
 from ..userinfo import USERINFO_URL
@@ -60,6 +61,15 @@ class _Response:
 
     def read(self, *args):
         return self._body.read(*args)
+
+
+class _Answer:
+    """A token endpoint answer as google-auth's transport hands it over."""
+
+    def __init__(self, status: int, payload: dict):
+        self.status = status
+        self.data = json.dumps(payload).encode()
+        self.headers = {}
 
 
 def _http_error(url: str, status: int, payload: dict) -> urllib.error.HTTPError:
@@ -114,10 +124,15 @@ class FakeGoogleAccounts:
 
     def install(self, monkeypatch) -> "FakeGoogleAccounts":
         previous = urllib.request.urlopen
+        previous_transport = AuthRequest.__call__
         fake = self
 
-        def refresh(credentials, request):
-            fake._refresh(credentials)
+        def transport(request, *args, **kwargs):
+            # google-auth passes everything by keyword; any other URL goes on.
+            url = args[0] if args else kwargs.get("url")
+            if url == TOKEN_URI:
+                return fake._refresh(kwargs.get("body"))
+            return previous_transport(request, *args, **kwargs)
 
         def urlopen(*args, **kwargs):
             # urlopen's own signature: `url` positionally or by keyword. What
@@ -131,29 +146,28 @@ class FakeGoogleAccounts:
                 return fake._userinfo(request)
             return previous(*args, **kwargs)
 
-        monkeypatch.setattr(Credentials, "refresh", refresh)
+        monkeypatch.setattr(AuthRequest, "__call__", transport)
         monkeypatch.setattr(urllib.request, "urlopen", urlopen)
         return self
 
-    def _refresh(self, credentials) -> None:
-        token, client = credentials.refresh_token, credentials.client_id
+    def _refresh(self, body) -> _Answer:
+        """The token endpoint's answer to a refresh posted with `body`."""
+        raw = body.decode() if isinstance(body, bytes) else body or ""
+        form = dict(urllib.parse.parse_qsl(raw))
+        token, client = form.get("refresh_token", ""), form.get("client_id", "")
+        scopes = form.get("scope", "").split()
         self.refreshes.append((token, client))
         if client in self.refused_clients:
-            raise RefreshError("invalid_client: Unauthorized",
-                               {"error": "invalid_client", "error_description": "Unauthorized"})
+            return _Answer(401, {"error": "invalid_client", "error_description": "Unauthorized"})
         grant = self.grants.get(token)
         if grant is None or grant.state == DEAD or grant.client != client:
-            raise RefreshError("invalid_grant: Bad Request",
-                               {"error": "invalid_grant", "error_description": "Bad Request"})
+            return _Answer(400, {"error": "invalid_grant", "error_description": "Bad Request"})
         if grant.state == RETRYABLE:
-            raise RefreshError("server_error: backend error",
-                               {"error": "server_error", "error_description": "backend error"},
-                               retryable=True)
-        if credentials.scopes and set(credentials.scopes) - set(grant.scopes):
-            raise RefreshError("invalid_scope: Bad Request",
-                               {"error": "invalid_scope", "error_description": "Bad Request"})
-        credentials.token = self._access_token(token)
-        credentials.expiry = _helpers.utcnow() + datetime.timedelta(hours=1)
+            raise TransportError("Google's token endpoint could not be reached")
+        if scopes and set(scopes) - set(grant.scopes):
+            return _Answer(400, {"error": "invalid_scope", "error_description": "Bad Request"})
+        return _Answer(200, {"access_token": self._access_token(token), "expires_in": 3600,
+                             "token_type": "Bearer"})
 
     def _access_token(self, refresh_token: str) -> str:
         self._count += 1

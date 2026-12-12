@@ -23,7 +23,9 @@ import urllib.request
 from unittest.mock import MagicMock
 
 import pytest
-from google.auth.exceptions import RefreshError
+from google.auth import _exponential_backoff
+from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import Request as AuthRequest
 from google.oauth2.credentials import Credentials
 
 from casa_google_signin import auth as auth_module
@@ -501,10 +503,8 @@ def _refresh_raising(monkeypatch, exc):
 
 
 @pytest.mark.parametrize("exc, kind", [
-    (RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"}), RefreshTerminal),
-    (RefreshError("invalid_token"), RefreshTerminal),
-    (RefreshError("Bad Request", {"error": "invalid_grant", "error_description": "Bad Request"}),
-     RefreshTerminal),                                              # the parsed body decides
+    (RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"}),
+     RefreshConfigError),                                           # no answer from Google behind it
     (RefreshError("invalid_grant: but retryable", {"error": "invalid_grant"}, retryable=True),
      RefreshRetryable),                                             # google-auth's own verdict first
     (RefreshError("server_error: backend error", retryable=True), RefreshRetryable),
@@ -515,13 +515,14 @@ def _refresh_raising(monkeypatch, exc):
     (RefreshError("invalid_scope: Bad Request", {"error": "invalid_scope"}), RefreshScopeError),
     (OSError("connection reset"), RefreshRetryable),
     (ValueError("anything else"), RefreshRetryable),
-], ids=["invalid_grant", "invalid_token", "body-decides", "retryable-first", "server-error",
+], ids=["no-answer-behind-it", "retryable-first", "server-error",
         "invalid_client", "unauthorized_client", "before-any-request", "invalid_scope",
         "transport", "unclassified"])
 def test_a_refresh_failure_is_one_of_three_kinds(auth, monkeypatch, exc, kind):
-    """Only an answer that names the grant is "dead". A refused client, a
-    refused scope and anything unclassified are not: destroying a working
-    sign-in needs positive evidence."""
+    """Raised by google-auth with no answer from Google reaching the
+    transport: never "dead". A refused client, a refused scope and anything
+    unclassified are not either: destroying a working sign-in needs positive
+    evidence, which only an answer gives (the table below)."""
     _refresh_raising(monkeypatch, exc)
     with pytest.raises(kind) as caught:
         auth.probe_refresh("rt-1", SCOPES)
@@ -534,14 +535,93 @@ def test_a_refused_scope_is_on_the_configuration_side(auth, monkeypatch):
         auth.probe_refresh("rt-1")
 
 
-def test_a_refresh_error_without_a_retryable_attribute_is_judged_by_its_code(auth, monkeypatch):
+def test_a_refresh_error_without_a_retryable_attribute_is_never_dead_without_an_answer(auth, monkeypatch):
     class Bare(Exception):
         pass
 
     monkeypatch.setattr(auth_module, "RefreshError", Bare)
-    _refresh_raising(monkeypatch, Bare("invalid_grant"))
-    with pytest.raises(RefreshTerminal):
+    _refresh_raising(monkeypatch, Bare("invalid_grant", {"error": "invalid_grant"}))
+    with pytest.raises(RefreshConfigError):
         auth.probe_refresh("rt-1")
+
+
+_GRANT_REFUSED = b'{"error": "invalid_grant", "error_description": "Bad Request"}'
+
+# (id, the token endpoint's answer to a refresh: (status, body), or an
+# exception the transport raises; the kind of failure it is). Only a 4xx
+# answer whose body parses as an object naming the grant says it is dead.
+TOKEN_ANSWERS = [
+    ("400-invalid_grant", (400, _GRANT_REFUSED), RefreshTerminal),
+    ("401-invalid_grant", (401, _GRANT_REFUSED), RefreshTerminal),
+    ("400-invalid_token", (400, b'{"error": "invalid_token"}'), RefreshTerminal),
+    ("502-invalid_grant", (502, _GRANT_REFUSED), RefreshRetryable),
+    ("500-invalid_grant", (500, _GRANT_REFUSED), RefreshRetryable),
+    ("503-invalid_grant", (503, _GRANT_REFUSED), RefreshRetryable),
+    ("302-invalid_grant", (302, _GRANT_REFUSED), RefreshConfigError),
+    ("400-invalid_client", (400, b'{"error": "invalid_client"}'), RefreshConfigError),
+    ("401-invalid_client", (401, b'{"error": "invalid_client", "error_description": "Unauthorized"}'),
+     RefreshConfigError),
+    ("400-unauthorized_client", (400, b'{"error": "unauthorized_client"}'), RefreshConfigError),
+    ("400-invalid_scope", (400, b'{"error": "invalid_scope"}'), RefreshScopeError),
+    ("400-no-error-field", (400, b"{}"), RefreshConfigError),
+    ("400-error-not-text", (400, b'{"error": 17}'), RefreshConfigError),
+    ("400-json-list", (400, b'["invalid_grant"]'), RefreshRetryable),
+    ("timeout", TransportError("read timed out"), RefreshRetryable),
+]
+
+
+class _AnsweringEndpoint:
+    """google-auth's own transport answering every token request with one
+    answer, so google-auth's parsing runs for real; counts the requests."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.requests = 0
+
+    def __call__(self, *args, **kwargs):
+        self.requests += 1
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        status, body = self.answer
+        return MagicMock(status=status, data=body, headers={})
+
+
+@pytest.fixture
+def answering(monkeypatch):
+    """`answering(answer)`: from now on the token endpoint gives `answer`.
+    google-auth's waits between its own retries are skipped."""
+    monkeypatch.setattr(_exponential_backoff.time, "sleep", lambda _seconds: None)
+
+    def install(answer) -> _AnsweringEndpoint:
+        endpoint = _AnsweringEndpoint(answer)
+        monkeypatch.setattr(AuthRequest, "__call__", lambda _transport, *a, **k: endpoint(*a, **k))
+        return endpoint
+    return install
+
+
+@pytest.mark.parametrize("owned", [True, False], ids=["owned", "not-owned"])
+@pytest.mark.parametrize("answer, kind", [row[1:] for row in TOKEN_ANSWERS],
+                         ids=[row[0] for row in TOKEN_ANSWERS])
+def test_only_a_definite_refusal_of_the_grant_removes_it(signin_world, answering, answer, kind, owned):
+    """What Google answered, as google-auth reads it, decides the kind; only
+    the dead kind removes the stored sign-in, and a record this session does
+    not own is never sent to Google at all."""
+    world = signin_world
+    world.active("rt-1", owner=None if owned else Owner(OP, "client-other"))
+    before = world.files()
+    endpoint = answering(answer)
+    assert _load(world) is False and not world.auth.in_service
+    if not owned:
+        assert endpoint.requests == 0 and world.files() == before
+        return
+    assert endpoint.requests >= 1
+    if kind is RefreshTerminal:
+        assert ACTIVE_NAME not in world.files()
+    else:
+        assert world.files() == before
+    with pytest.raises(kind) as caught:
+        world.auth.probe_refresh("rt-1", SCOPES)
+    assert type(caught.value) is kind
 
 
 def test_the_fake_answers_as_google_auth_classifies(signin_world):
