@@ -1021,6 +1021,26 @@ def test_a_result_not_published_yet_is_tried_again_later(signin_world, monkeypat
     assert world.casa.collected == [flow] * 3 and world.casa.acked == []
 
 
+def test_a_newer_result_not_published_yet_does_not_hold_up_an_older_one(signin_world, monkeypatch):
+    """The pass goes on to the next attempt: an older ready sign-in is
+    stored now, and the newer one once Casa has published it."""
+    world = signin_world
+    monkeypatch.setattr(auth_flow, "_COLLECT_BACKOFF_S", 0.0)
+    older = world.attempt("rt-older")
+    newer = world.attempt("rt-newer")
+    (world.casa.spool / "results" / f"{newer}.json").unlink()
+    out = world.collect()
+    assert out == {"status": "retry_later", "messages": [CONNECTED], "promoted": True}
+    assert world.store.load_active().flow == older and world.auth.active_refresh_token == "rt-older"
+    assert codes(world) == [f"code-{older}"] and world.casa.acked == [older]
+    assert world.casa.waiting() == [newer]
+    world.casa.redirect(newer, [["code", f"code-{newer}"]])              # Casa publishes it
+    assert world.collect() == {"status": "ok", "messages": [CONNECTED], "promoted": True}
+    assert world.store.load_active().flow == newer and world.auth.active_refresh_token == "rt-newer"
+    assert codes(world) == [f"code-{older}", f"code-{newer}"] and world.casa.acked == [older, newer]
+    assert world.casa.waiting() == []
+
+
 def test_a_sign_in_promoted_before_a_stop_is_activated_then_acked(signin_world):
     """The pass that promoted it stopped before its ack. The next one finds
     the result picked up and the flow already stored: no second exchange."""
