@@ -1222,19 +1222,23 @@ def test_leave_without_a_hook_only_takes_the_grant_out(world):
 
 def test_leave_logs_a_hook_that_fails_and_returns(world, capsys):
     """What leaves service goes on with its own work afterwards (a
-    recovery, an erase): a plugin's hook that raises must not end it."""
-    world.active("rt-A")
+    recovery, an erase): a plugin's hook that raises must not end it. The
+    line names the exception's type only: its text is whatever the plugin
+    put there, here the refresh token it kept."""
+    world.active("rt-secret-value")
 
     def failing():
-        raise RuntimeError("nothing to drop")
+        raise KeyError("rt-secret-value")
     service = Service(world.auth, world.cb, on_leave=failing)
     assert service.check() == "none" and service.in_service
     capsys.readouterr()
     assert service.leave() is None
     assert not service.in_service and world.auth.credentials is None
-    assert capsys.readouterr().err == (
-        f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed (RuntimeError: nothing to drop); "
+    logged = capsys.readouterr().err
+    assert logged == (
+        f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed (KeyError); "
         "the process is out of service all the same.\n")
+    assert "rt-secret-value" not in logged
 
 
 @pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])

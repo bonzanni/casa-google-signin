@@ -123,7 +123,7 @@ class Service:
         self.cb = cb
         # Run whenever this object takes the process out of service. The
         # plugin's server drops there whatever it built from the grant. If
-        # it raises, `leave` logs that and goes on.
+        # it raises, `leave` logs the exception's type and goes on.
         self.on_leave = on_leave
 
     @property
@@ -139,6 +139,11 @@ class Service:
         raised the epoch and still has every file to delete. It is logged,
         and the process is out of service all the same. Only what is not an
         Exception (the process being stopped) goes through.
+
+        The line names the exception's type, never its text: that is
+        whatever the plugin put there, a token included, and producing it
+        can fail. Writing the line is best effort too (standard error may
+        be a closed pipe).
         """
         self.auth.deactivate()
         if self.on_leave is None:
@@ -146,9 +151,12 @@ class Service:
         try:
             self.on_leave()
         except Exception as exc:
-            print(f"{self.auth.config.log_prefix}: the on_leave hook failed "
-                  f"({type(exc).__name__}: {exc}); the process is out of service all the same.",
-                  file=sys.stderr)
+            try:
+                print(f"{self.auth.config.log_prefix}: the on_leave hook failed "
+                      f"({type(exc).__name__}); the process is out of service all the same.",
+                      file=sys.stderr)
+            except Exception:
+                pass
 
     # ── The check before every call ──────────────────────────────────────────
 

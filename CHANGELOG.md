@@ -82,8 +82,10 @@
   `collect()`, `erase()` and `google_mcp()`, with the `on_activate` and
   `on_leave` hooks. The package names it together with the configuration
   classes and the errors a plugin catches.
-- An `on_leave` hook that raises is logged and stops nothing: the call that
-  left service goes on to recover, and a full erase deletes and reports.
+- An `on_leave` hook that raises is logged by the exception's type alone (its
+  text may hold anything the plugin put there) and stops nothing: the call
+  that left service goes on to recover, and a full erase deletes and reports,
+  also when the line cannot be written.
 - `casa_google_signin.testing`: `world.interleave(point, run)` runs another
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and

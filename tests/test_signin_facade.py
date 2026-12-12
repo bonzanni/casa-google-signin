@@ -362,28 +362,55 @@ def test_the_leave_hook_runs_whenever_the_process_stops_serving(world):
     assert refusal(signin) == T.require_not_connected and left == [None, None]
 
 
-LEAVE_HOOK_FAILED = (f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed "
-                     "(KeyError: 'runtime'); the process is out of service all the same.\n")
+def leave_hook_failed(kind: str) -> str:
+    """The line logged for an `on_leave` hook that raised: the exception's
+    type, never its text, which is whatever the plugin put there."""
+    return (f"{EXAMPLE_CONFIG.log_prefix}: the on_leave hook failed ({kind}); "
+            "the process is out of service all the same.\n")
 
 
-def failing_leave_hook(left: list):
+class Unprintable(Exception):
+    """An exception whose text cannot even be produced."""
+    def __str__(self):
+        raise RuntimeError("no text for this one")
+    __repr__ = __str__
+
+
+# What a failing hook raises: an ordinary error, and one that cannot be printed.
+HOOK_FAILURES = ["KeyError", "Unprintable"]
+
+
+def failing_leave_hook(left: list, raises: str = "KeyError"):
     """A plugin's `on_leave` that fails each time it runs: there is nothing
     to drop, and it did not expect that."""
     def drop_runtime():
         left.append("left")
+        if raises == "Unprintable":
+            raise Unprintable()
         {}.pop("runtime")
     return drop_runtime
 
 
+class ClosedPipe:
+    """A standard error whose reader has gone: every write fails."""
+    def write(self, text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
 @pytest.mark.parametrize("tool", ["setup", "require"])
-def test_a_leave_hook_that_fails_does_not_keep_the_call_from_recovering(world, capsys, tool):
+def test_a_leave_hook_that_fails_does_not_keep_the_call_from_recovering(world, capsys, tool,
+                                                                         raises):
     """This process serves a sign-in; another one erases it and connects a
     new one. The next call here leaves service first, and the plugin's hook
     raises. That is the plugin's failure and is logged; the same call goes
     on to recover and is served on the new sign-in."""
     world.active("rt-A")
     left = []
-    signin = started(world, on_leave=failing_leave_hook(left))
+    signin = started(world, on_leave=failing_leave_hook(left, raises))
     signin.require()
     assert started(world).erase(keep_sign_in=False)["erasure"] == "complete"
     world.active("rt-B")
@@ -399,17 +426,18 @@ def test_a_leave_hook_that_fails_does_not_keep_the_call_from_recovering(world, c
     assert signin.auth.in_service and signin.auth.active_epoch == 1
     assert served_with(world, signin) == "rt-B"
     logged = capsys.readouterr().err
-    assert logged.count("on_leave") == 1 and LEAVE_HOOK_FAILED in logged
+    assert logged.count("on_leave") == 1 and leave_hook_failed(raises) in logged
 
 
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
 @pytest.mark.parametrize("process", ["in-service", "not-in-service"])
-def test_a_leave_hook_that_fails_does_not_stop_a_full_erase(world, capsys, process):
+def test_a_leave_hook_that_fails_does_not_stop_a_full_erase(world, capsys, process, raises):
     """The erase has raised the epoch when it takes the process out of
     service. Stopped there by the plugin's hook, it would leave the sign-in
     file on disk and Casa without an answer."""
     world.active("rt-A")
     left = []
-    signin = started(world, on_leave=failing_leave_hook(left))
+    signin = started(world, on_leave=failing_leave_hook(left, raises))
     if process == "in-service":
         signin.require()
     (world.dir / "items.db").write_text("the plugin's own data")
@@ -419,10 +447,31 @@ def test_a_leave_hook_that_fails_does_not_stop_a_full_erase(world, capsys, proce
     assert left == ["left"] and not signin.auth.in_service
     assert signin.auth.credentials is None
     logged = capsys.readouterr().err
-    assert logged.count("on_leave") == 1 and LEAVE_HOOK_FAILED in logged
+    assert logged.count("on_leave") == 1 and leave_hook_failed(raises) in logged
     with collect_lock(world.dir) as free:
         assert free
     assert refusal(signin) == T.require_not_connected
+
+
+@pytest.mark.parametrize("process", ["in-service", "not-in-service"])
+def test_a_full_erase_completes_when_a_failing_leave_hook_cannot_be_logged(world, monkeypatch,
+                                                                           process):
+    """Standard error is a pipe whose reader has gone. Writing the line
+    about the failed hook fails too, and the erase still deletes and
+    reports: a log line is never a reason to stop."""
+    world.active("rt-A")
+    left = []
+    signin = started(world, on_leave=failing_leave_hook(left))
+    if process == "in-service":
+        signin.require()
+    (world.dir / "items.db").write_text("the plugin's own data")
+
+    monkeypatch.setattr(sys, "stderr", ClosedPipe())
+    assert signin.erase(keep_sign_in=False) == {"erasure": "complete", "report": T.erase_done}
+    monkeypatch.undo()
+    assert set(world.files()) == {"collect.lock", EPOCH_NAME} and world.raw("epoch") == 1
+    assert left == ["left"] and not signin.auth.in_service
+    assert signin.auth.credentials is None
 
 
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):

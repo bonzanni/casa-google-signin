@@ -53,8 +53,8 @@ class SignIn:
     Google: an activation can run under the sign-in lock. `on_leave` runs
     each time the process stops serving (the sign-in was erased, replaced
     by another session's, or is gone), after the grant is out: the plugin
-    drops there what it built. If it raises, that is logged and the call or
-    the erase that left service goes on.
+    drops there what it built. If it raises, the exception's type is logged
+    (never its text) and the call or the erase that left service goes on.
 
     Building the object reads and creates nothing, so a server can build it
     when its module is imported.

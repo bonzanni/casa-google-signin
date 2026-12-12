@@ -49,8 +49,8 @@ place: the plugin builds there what it derives from the grant. If it raises,
 the process is not in service and nothing is reported as connected. It must
 not call Google. `on_leave` runs each time the process stops serving, because
 the sign-in was erased, replaced by another session's, or is gone: the plugin
-drops there what it built. If it raises, that is logged and the call or the
-erase that left service goes on.
+drops there what it built. If it raises, the exception's type is logged (never
+its text) and the call or the erase that left service goes on.
 
 Several servers of one plugin share a data directory, one per Casa session.
 Each serves only a sign-in made by a session with its own address and OAuth
