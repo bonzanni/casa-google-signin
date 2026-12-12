@@ -1,0 +1,72 @@
+# Runs the tests on every pull request and every push to main, and fails when
+# the committed manifest (src/casa_google_signin/SHA256SUMS) is not what
+# `tools/vendor.py manifest` writes.
+#
+# On a push to main that passes, creates the annotated tag v<VERSION> at that
+# commit, unless the tag exists already or the file RELEASED is absent. A
+# plugin vendors a release from that tag. RELEASED keeps a version that is
+# still being built from being tagged: it is added in the change that makes
+# the version ready, and after that bumping VERSION and merging is the whole
+# release procedure.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11" # the plugins' server/vendor is built for CPython 3.11
+      - run: pip install -r requirements-dev.txt
+      - name: The manifest is current
+        run: |
+          python tools/vendor.py manifest
+          git diff --exit-code -- src/casa_google_signin/SHA256SUMS
+      - run: python -m pytest tests tools -q
+
+  release:
+    needs: test
+    if: github.event_name == 'push'
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the tag
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag v<VERSION> unless it is tagged already or not ready
+        run: |
+          if [ ! -f RELEASED ]; then
+            echo "RELEASED is absent: this version is not ready, nothing is tagged"
+            exit 0
+          fi
+          version=$(cat src/casa_google_signin/VERSION)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "VERSION '$version' is not MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          tag="v$version"
+          # Exit status 2 is "no such ref"; anything else but 0 is a failure.
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "$tag exists already"
+            exit 0
+          elif [ "$status" -ne 2 ]; then
+            echo "could not look up $tag (git ls-remote exited $status)" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
