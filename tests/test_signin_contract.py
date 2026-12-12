@@ -299,10 +299,15 @@ def test_a_0_1_0_data_directory_is_still_signed_in(golden_world, name):
         assert _offered(world) == [1] and world.files()[ACTIVE_NAME] == before[ACTIVE_NAME]
 
     elif name == "erased":
-        # Erased twelve times, then signed in; another account's sign-in was
-        # decided on and not yet finished, and its notice was relayed once.
+        # Erased twelve times, then signed in by a recovery, whose "connected"
+        # notice a collect relayed once. Another account's sign-in was then
+        # decided on by a recovery that queued its notice and stopped before
+        # the ack: the stage is still there, its notice not yet relayed.
         stage = _golden(name, STAGED_NAME)
-        notice, = _golden(name, NOTICE_NAME)["notices"]
+        connected, refused = _golden(name, NOTICE_NAME)["notices"]
+        assert (connected["offered"], refused["offered"]) == (1, 0)
+        assert connected["message"] == "Example connected as a@example.com."
+        assert refused["message"] == stage["verdict"]["message"] and B in refused["message"]
         assert world.store.epoch() == 12
         assert world.recover() == "settled"
         assert world.google.refreshes == [("rt-golden-erased", CLIENT)]       # nothing else was asked
@@ -311,8 +316,11 @@ def test_a_0_1_0_data_directory_is_still_signed_in(golden_world, name):
         assert world.auth.active_epoch == 12 and world.auth.google_grant()[0]
         assert world.casa.acked == [stage["flow"]] and STAGED_NAME not in world.files()
         assert world.files()[NOTICE_NAME] == before[NOTICE_NAME]              # no second notice for it
-        assert world.collect() == {"status": "ok", "messages": [notice["message"]], "promoted": False}
-        assert B in notice["message"] and _offered(world) == [2]
+        # Both notices hold: the sign-in is still the stored one, and the
+        # refusal is of this epoch. A collect relays them in the order queued.
+        assert world.collect() == {"status": "ok", "promoted": False,
+                                   "messages": [connected["message"], refused["message"]]}
+        assert _offered(world) == [2, 1]
         assert world.files()[ACTIVE_NAME] == before[ACTIVE_NAME]
         assert world.files()[EPOCH_NAME] == b"12"
 
@@ -368,14 +376,14 @@ def test_the_golden_set_is_the_one_0_1_0_wrote(golden_world):
     """Thirteen files, byte for byte, before and after a test ran on a copy.
     The set is never edited or written again: a format change adds a
     directory beside it."""
-    assert _digest() == "95e11779abe1cc9070d3f7d52a2c3f4ee26490ff90ad5a336024c8b7df26e015"
+    assert _digest() == "8e94b220f3bad77022263ab4c58d1a60c9f4b2f61d3994bb084f871a35603828"
     for name in DIRECTORIES:
         (GOLDEN / name / LOCK_NAME).read_bytes()
     world = golden_world("erased")
     world.recover()
     world.collect()
     world.erase()
-    assert _digest() == "95e11779abe1cc9070d3f7d52a2c3f4ee26490ff90ad5a336024c8b7df26e015"
+    assert _digest() == "8e94b220f3bad77022263ab4c58d1a60c9f4b2f61d3994bb084f871a35603828"
 
 
 # ── The link meta ────────────────────────────────────────────────────────────

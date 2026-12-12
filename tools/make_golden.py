@@ -12,7 +12,9 @@ change of the format is a new directory beside it, made by a new script.
 
 Each directory is made by driving the real sign-in code (a link, Casa's
 redirect, a collect, a recovery, an erase) in the test world, with Google's
-account side and Casa stood in for, and stopping where the scenario says.
+account side and Casa stood in for, and stopping the process at a write
+where the directory shows an interrupted state. Nothing here writes a
+sign-in file itself, so each directory is a state a real run leaves behind.
 Every file is then copied byte for byte. Nothing in them is real: the
 addresses are example.com's, the tokens and states are made-up words, and
 the clock is fixed, so a second run on the same code would write the same
@@ -20,12 +22,13 @@ bytes.
 
     fresh/    never erased; a sign-in that a recovery connected, with its
               "connected" notice not yet relayed
-    erased/   erased twelve times, then signed in; a later sign-in with
-              another account whose decision is written and whose notice a
-              collect has relayed once
+    erased/   erased twelve times, then a sign-in that a recovery connected
+              and whose "connected" notice a collect has relayed once; a
+              later sign-in with another account, which a recovery decided
+              on, queued the notice for, and stopped before its ack
     staged/   stopped right after the first grant was staged
-    dropped/  a grant for which Google named no scope, stopped after the
-              decision to drop it was written
+    dropped/  a grant for which Google named no scope, in a collect that
+              stopped after it wrote the decision to drop it
     link-meta.json   the meta of a link made at epoch 0 and of one at epoch 12
 """
 from __future__ import annotations
@@ -43,7 +46,6 @@ import pytest  # noqa: E402
 
 from casa_google_signin import token_store  # noqa: E402
 from casa_google_signin.auth_flow import start  # noqa: E402
-from casa_google_signin.locks import collect_lock  # noqa: E402
 from casa_google_signin.testing import network_guard  # noqa: E402
 from casa_google_signin.testing.example import EXAMPLE_CONFIG  # noqa: E402
 from casa_google_signin.testing.fixtures import ProcessStopped, SignInWorld  # noqa: E402
@@ -76,15 +78,27 @@ def _used_link(world: SignInWorld, clock: Clock, token: str, state: str, **attem
     return flow
 
 
-def _staged_unverified(world: SignInWorld, clock: Clock, token: str, state: str, **attempt) -> str:
+def _staged_unverified(world: SignInWorld, clock: Clock, token: str, state: str, **attempt) -> dict:
     """A collect that exchanged the code and staged the grant while Google
-    could not yet say whose it is."""
-    flow = _used_link(world, clock, token, state, **attempt)
+    could not yet say whose it is. Returns the collect's answer."""
+    _used_link(world, clock, token, state, **attempt)
     world.google.identity_down = True
     out = world.collect()
     world.google.identity_down = False
     assert out["status"] == "retry_later", out
-    return flow
+    return out
+
+
+def _stopped_at_ack(world: SignInWorld, step) -> None:
+    """`step` (the world's collect or recovery) with the process stopped
+    where it would ack: what it decided is written, the attempt is still at
+    Casa."""
+    try:
+        with world.stop_at(world.cb, "ack"):
+            step()
+    except ProcessStopped:
+        return
+    raise AssertionError(f"the {step.__name__} did not reach its ack")
 
 
 def fresh(world: SignInWorld, clock: Clock) -> dict:
@@ -98,20 +112,12 @@ def erased(world: SignInWorld, clock: Clock) -> dict:
     assert world.recover() == "none"                 # any sign-in step takes the lock: the directory exists
     for _ in range(12):
         assert world.erase()["erasure"] == "complete"
-    _used_link(world, clock, "rt-golden-erased", "golden-erased")
-    assert world.collect()["promoted"]
-    _staged_unverified(world, clock, "rt-golden-erased-other", "golden-erased-other", account=B)
-    try:
-        with world.stop_at(world.cb, "ack"):         # decided, noted, and stopped before the ack
-            world.recover()
-    except ProcessStopped:
-        pass
-    else:
-        raise AssertionError("the recovery did not reach its ack")
-    # No pass can relay a notice and leave its stage behind, so the one
-    # offer is counted by the writer a collect pass ends with.
-    with collect_lock(world.dir):
-        world.store.record_notices_offered(world.auth.owner)
+    _staged_unverified(world, clock, "rt-golden-erased", "golden-erased")
+    assert world.recover() == "promoted"             # connected with nobody listening: the notice is queued
+    # The collect that stages the other account's grant relays that notice.
+    out = _staged_unverified(world, clock, "rt-golden-erased-other", "golden-erased-other", account=B)
+    assert out["messages"][0] == f"Example connected as {A}.", out
+    _stopped_at_ack(world, world.recover)            # decided, noted, and stopped before the ack
     start(world.auth, world.cb)
     return world.casa.minted[-1]
 
@@ -122,13 +128,7 @@ def staged(world: SignInWorld, clock: Clock) -> None:
 
 def dropped(world: SignInWorld, clock: Clock) -> None:
     _used_link(world, clock, "rt-golden-dropped", "golden-dropped", scopes=None)
-    try:
-        with world.stop_at(world.cb, "ack"):
-            world.collect()
-    except ProcessStopped:
-        pass
-    else:
-        raise AssertionError("the collect did not reach its ack")
+    _stopped_at_ack(world, world.collect)
 
 
 EXPECTED = {
