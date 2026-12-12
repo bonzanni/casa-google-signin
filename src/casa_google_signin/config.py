@@ -487,7 +487,8 @@ class Texts:
                 f"(this ends {product}'s access only; a deleted client can be restored within "
                 "30 days)."),
             erase_data_done=(
-                f"The {product} sign-in files are kept; the plugin stores nothing else. "
+                f"The {product} sign-in files are kept; whatever else the plugin stored "
+                "is deleted. "
                 f"{apps}"),
             erase_incomplete=(
                 "The erase is not complete: could not delete {items}. Run it again; if it "

@@ -104,6 +104,9 @@
   `unavailable`, the collect's message and the recovery's log line name the
   type alone. A failure of the library's own part of an activation keeps
   its text.
+- The data-only erase's report says the plugin's own data is deleted ("whatever
+  else the plugin stored is deleted"), true for a plugin with data of its own
+  and for one without.
 - An activation whose `on_activate` raised runs `on_leave` (through the same
   guarded path as every leave), so a plugin drops what its hook built before
   it failed. The stored sign-in is kept, and the next call tries again.
