@@ -125,14 +125,15 @@ _PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 
 @pytest.fixture
 def https_proxy(monkeypatch):
-    """A loopback proxy, and `point()` to set HTTPS_PROXY at it. Through such
+    """A loopback proxy, and `point(name)` to set HTTPS_PROXY (or another
+    spelling) at it. Through such
     a proxy the socket guard alone would see only a permitted local
     connection. Every proxy variable starts unset."""
-    for name in _PROXY_NAMES:
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
+    for name in list(os.environ):
+        if name.upper() in _PROXY_NAMES:
+            monkeypatch.delenv(name)
     with _loopback_proxy() as (url, seen):
-        yield url, seen, lambda: monkeypatch.setenv("HTTPS_PROXY", url)
+        yield url, seen, lambda name="HTTPS_PROXY": monkeypatch.setenv(name, url)
 
 
 # The guard clears proxy settings when it starts, so the requests tests set
@@ -172,24 +173,26 @@ def test_a_request_to_this_machine_through_requests_still_goes_through(https_pro
     guard.check()
 
 
-def test_a_proxy_set_before_the_guard_is_not_used_by_any_client(https_proxy):
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "Https_Proxy"])
+def test_a_proxy_set_before_the_guard_is_not_used_by_any_client(https_proxy, name):
     """The MCP client (httpx2) has no hook of its own: with the proxy
     settings cleared it connects to the real destination, which the socket
-    guard refuses."""
+    guard refuses. httpx2 reads a proxy variable in any letter case."""
     import httpx2
 
     url, seen, point = https_proxy
-    point()
+    point(name)
     with network_guard() as guard:
         with httpx2.Client(timeout=5) as client:
             with pytest.raises((NetworkBlocked, httpx2.TransportError)):
                 client.get("https://calendarmcp.googleapis.com/mcp/v1")
     assert seen == [], "the proxy was asked to reach Google"
     assert guard.attempts == ["calendarmcp.googleapis.com"]
-    assert os.environ["HTTPS_PROXY"] == url
+    assert os.environ[name] == url
 
 
-@pytest.mark.parametrize("name", _PROXY_NAMES + tuple(n.lower() for n in _PROXY_NAMES))
+@pytest.mark.parametrize("name", _PROXY_NAMES + tuple(n.lower() for n in _PROXY_NAMES)
+                         + ("Https_Proxy", "No_Proxy"))
 def test_proxy_settings_are_cleared_for_the_guard_and_restored_after(monkeypatch, name):
     monkeypatch.setenv(name, "http://127.0.0.1:9")
     with network_guard():

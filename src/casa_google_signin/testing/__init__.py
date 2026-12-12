@@ -21,9 +21,14 @@ from typing import Iterator
 
 LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
-# Cleared while the guard runs, so no HTTP client goes through a proxy.
-PROXY_VARIABLES = tuple(name for upper in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
-                        for name in (upper, upper.lower()))
+# Cleared while the guard runs, in any letter case (clients read them so),
+# so no HTTP client goes through a proxy.
+PROXY_VARIABLES = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+
+
+def _proxy_names() -> list[str]:
+    """The proxy variables set now, each in its own spelling."""
+    return [name for name in os.environ if name.lower() in PROXY_VARIABLES]
 
 
 class NetworkBlocked(OSError):
@@ -79,13 +84,13 @@ def network_guard() -> Iterator[NetworkGuard]:
     - Sockets: a connection or name lookup for anything but this machine is
       recorded and refused. Unix sockets and loopback stay usable, because
       Casa's broker is a Unix socket and the MCP tests run local servers.
-    - Proxy settings (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, either
-      case) are removed from the environment, so every client connects to
+    - Proxy settings (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY, in any
+      letter case) are removed from the environment, so every client connects to
       its real destination, which the socket guard then sees; a proxy on
       this machine would otherwise hide it.
 
-    Everything patched, and the proxy settings as they were, are restored
-    when the block ends.
+    Everything patched, and the proxy settings as they were (each in its
+    own spelling), are restored when the block ends.
     """
     import http.client
 
@@ -148,7 +153,7 @@ def network_guard() -> Iterator[NetworkGuard]:
             refuse(host)
         return real_getaddrinfo(host, *args, **kwargs)
 
-    proxies = {name: os.environ.pop(name) for name in PROXY_VARIABLES if name in os.environ}
+    proxies = {name: os.environ.pop(name) for name in _proxy_names()}
     urllib.request.urlopen = urlopen
     requests.adapters.HTTPAdapter.send = send
     http.client.HTTPConnection.putrequest = putrequest
@@ -164,6 +169,6 @@ def network_guard() -> Iterator[NetworkGuard]:
         socket.socket.connect = real_connect
         socket.socket.connect_ex = real_connect_ex
         socket.getaddrinfo = real_getaddrinfo
-        for name in PROXY_VARIABLES:
-            os.environ.pop(name, None)
+        for name in _proxy_names():
+            del os.environ[name]
         os.environ.update(proxies)
