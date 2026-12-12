@@ -45,7 +45,7 @@ import os
 import shutil
 import stat
 import sys
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 
 from .config import PERMISSIONS_PAGE
@@ -108,9 +108,14 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
     if not stat.S_ISDIR(mode):
         return _result(False, texts.erase_uninspectable.format(detail="it is not a directory"))
 
-    # 2. The plugin's own work that must not be interrupted, tried once.
-    outer = hooks.outer_context(data_dir) if hooks.outer_context is not None else nullcontext(True)
-    with outer as free:
+    # 2. The plugin's own work that must not be interrupted, tried once. A
+    # context that cannot be entered (its own lock file unreadable) fails
+    # here, before anything was changed.
+    with ExitStack() as outer:
+        try:
+            free = _enter(outer, hooks.outer_context, data_dir, True)
+        except OSError as exc:
+            return _result(False, texts.erase_uninspectable.format(detail=exc.strerror or exc))
         if not free:
             return _result(False, texts.erase_outer_busy.format(reason=hooks.outer_busy_text))
         # 3. The sign-in lock. A directory that is there but cannot be
@@ -138,9 +143,15 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
                           f"({exc}).", file=sys.stderr)
                     return _result(False, texts.erase_epoch_failed)
                 service.leave()
-            # 5. The walk, under the plugin's own lock on its files.
-            walk = hooks.walk_context(data_dir) if hooks.walk_context is not None else nullcontext()
-            with walk:
+            # 5. The walk, under the plugin's own lock on its files. A lock
+            # that cannot be taken deletes nothing; in a full erase the epoch
+            # is raised already, so that is an incomplete erase, not one
+            # that changed nothing.
+            try:
+                _enter(locked, hooks.walk_context, data_dir, None)
+            except OSError as exc:
+                errors, left = [f"any file ({exc.strerror or exc})"], []
+            else:
                 if before_delete is not None:
                     before_delete()
                 errors, left = _delete_all_but(data_dir, keep)
@@ -151,6 +162,16 @@ def erase(service, *, keep_sign_in: bool, before_delete=None) -> dict:
         return _result(False, text.format(items=", ".join(errors or left)), hooks.report_note)
     return _result(True, texts.erase_data_done if keep_sign_in else texts.erase_done,
                    hooks.report_note)
+
+
+def _enter(stack: ExitStack, hook, data_dir: Path, default):
+    """Enter the context the plugin's `hook` makes for `data_dir` on `stack`
+    and return what it yields; `default` when the plugin has no such hook.
+    Only making and entering it is inside a caller's handler: what runs in
+    the context is not."""
+    if hook is None:
+        return default
+    return stack.enter_context(hook(data_dir))
 
 
 def _delete_all_but(data_dir: Path, keep) -> tuple[list[str], list[str]]:

@@ -138,6 +138,9 @@ class Hooks:
         self.busy = False
         self.events: list[str] = []
         self.world = None
+        # ("outer" or "walk", an exception): entering that context raises it,
+        # as an unreadable lock file of the plugin's makes it fail.
+        self.fault = None
 
     def _note(self, event: str) -> None:
         self.events.append(f"{event}:{'locked' if held(self.world.dir) else 'unlocked'}")
@@ -146,6 +149,8 @@ class Hooks:
     def outer(self, data_dir):
         assert data_dir == self.world.dir
         self._note("outer-in")
+        if self.fault and self.fault[0] == "outer":
+            raise self.fault[1]
         try:
             yield not self.busy
         finally:
@@ -155,6 +160,8 @@ class Hooks:
     def walk(self, data_dir):
         assert data_dir == self.world.dir
         self._note("walk-in")
+        if self.fault and self.fault[0] == "walk":
+            raise self.fault[1]
         try:
             yield
         finally:
@@ -227,6 +234,66 @@ def test_the_plugins_sentence_is_added_to_the_report_of_an_erase_that_ran(hooked
     done = world.erase(keep_sign_in)
     assert done == {"erasure": "complete",
                     "report": (T.erase_data_done if keep_sign_in else T.erase_done) + note}
+
+
+@KINDS
+def test_a_plugins_context_that_cannot_be_entered_changes_nothing(hooked, keep_sign_in):
+    """Its own files could not be read: the erase answers as for a directory
+    it cannot read, before any lock and any change."""
+    world = hooked.world
+    _populated(world)
+    before = world.files()
+    hooked.fault = ("outer", PermissionError(13, "Permission denied"))
+    session = Session(world.auth)
+    result = erasure.erase(session, keep_sign_in=keep_sign_in)
+    assert result == {"erasure": "incomplete",
+                      "report": T.erase_uninspectable.format(detail="Permission denied")}
+    assert result["report"].startswith("Nothing was erased: ")
+    assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+    assert hooked.events == ["outer-in:unlocked"] and not held(world.dir)
+
+
+@KINDS
+def test_a_walk_lock_that_cannot_be_taken_is_incomplete_and_deletes_nothing(hooked, keep_sign_in):
+    """After the epoch, in a full erase: the sign-in is already hidden, so
+    the answer is not "nothing was erased" but an incomplete erase that says
+    nothing could be deleted."""
+    world = hooked.world
+    _populated(world)
+    before = world.files()
+    hooked.fault = ("walk", PermissionError(13, "Permission denied"))
+    called = []
+    session = Session(world.auth)
+    result = erasure.erase(session, keep_sign_in=keep_sign_in, before_delete=lambda: called.append(1))
+    text = T.erase_data_incomplete if keep_sign_in else T.erase_incomplete
+    assert result == {"erasure": "incomplete", "report": (
+        text.format(items="any file (Permission denied)")
+        + " The example items already sent are not affected.")}
+    assert called == [] and not held(world.dir)
+    assert hooked.events == ["outer-in:unlocked", "walk-in:locked", "outer-out:unlocked"]
+    if keep_sign_in:
+        assert world.files() == before and world.store.epoch() == 0 and session.left == 0
+    else:
+        assert {name: data for name, data in world.files().items() if name != EPOCH_NAME} == before
+        assert world.store.epoch() == 1 and session.left == 1
+    hooked.fault = None                                  # run again, it completes
+    assert world.erase(keep_sign_in)["erasure"] == "complete"
+
+
+@pytest.mark.parametrize("where", ["outer", "walk"])
+def test_only_a_file_fault_entering_a_plugins_context_is_answered(hooked, monkeypatch, where):
+    """Anything else raised entering the plugin's context, and any fault of
+    the walk itself once inside, is not turned into an answer."""
+    world = hooked.world
+    _populated(world)
+    hooked.fault = (where, RuntimeError("a mistake in the plugin"))
+    with pytest.raises(RuntimeError):
+        erasure.erase(Session(world.auth), keep_sign_in=False)
+    hooked.fault = None
+    monkeypatch.setattr(erasure, "_delete_all_but", lambda *_: (_ for _ in ()).throw(
+        OSError(5, "Input/output error")))
+    with pytest.raises(OSError):
+        erasure.erase(Session(world.auth), keep_sign_in=False)
 
 
 def test_an_erase_that_changed_nothing_does_not_carry_the_plugins_sentence(hooked, monkeypatch):
