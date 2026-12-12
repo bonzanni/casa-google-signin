@@ -90,8 +90,6 @@ class _Answered:
         self.status = response.status
         return response
 
-_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]*")
-
 
 def owner_of(auth) -> Owner:
     """The owner key of the session `auth`: its configured address and its
@@ -106,24 +104,29 @@ def missing_scopes(wanted, granted) -> list[str]:
     return [scope for scope in wanted if scope not in granted]
 
 
+def _error_code(body) -> str:
+    """The OAuth2 error code of an answer body parsed as JSON, or "": only
+    an object's `error` field names one."""
+    if not isinstance(body, dict):
+        return ""
+    code = body.get("error")
+    return code.strip().lower() if isinstance(code, str) else ""
+
+
 def _refresh_error_code(exc) -> str:
-    """The OAuth2 error code a google-auth RefreshError carries, or "".
+    """The OAuth2 error code of the answer a google-auth RefreshError
+    carries, or "".
 
     google-auth raises `RefreshError("<error>: <description>", <body>,
-    retryable=...)`, so the parsed body is read first and the message only as
-    a fallback, from `args[0]`: an exception with several arguments
-    stringifies to the whole tuple. A RefreshError raised before any request
-    carries neither and yields "".
+    retryable=...)` for an answer whose body parsed as a JSON object, and
+    `RefreshError(<the body as text>)` for any other, so only a parsed body
+    names a code. The message is never read for one: text that merely
+    begins with an error code is not Google's answer.
     """
-    args = getattr(exc, "args", ())
-    for arg in args:
+    for arg in getattr(exc, "args", ()):
         if isinstance(arg, dict):
-            code = arg.get("error")
-            if isinstance(code, str) and code.strip():
-                return code.strip().lower()
-    text = args[0] if args and isinstance(args[0], str) else str(exc)
-    head = text.split(":", 1)[0].strip().lower()
-    return head if _ERROR_CODE.fullmatch(head) else ""
+            return _error_code(arg)
+    return ""
 
 
 class GoogleAuth:
@@ -505,14 +508,14 @@ class GoogleAuth:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             error, detail = _error_report(exc)
-            if exc.code == 429 or exc.code >= 500:
+            if _server_side(exc.code):
                 raise ExchangeRetryable(f"Token exchange retryable ({exc.code}): {detail}")
             # Not every refusal means the code is dead. After a rotated
             # client secret Google answers `invalid_client`, and with a wrong
             # redirect URI `redirect_uri_mismatch`: the code is still good.
-            # Only a code that names the grant is terminal; a refusal that
-            # cannot be classified stays on the configuration side.
-            if error in _CREDENTIAL_DEAD_CODES:
+            # Only a 4xx answer that names the grant is terminal; a refusal
+            # that cannot be classified stays on the configuration side.
+            if _grant_refused(exc.code, error):
                 raise ExchangeTerminal(f"Token exchange failed ({exc.code}): {detail}")
             raise ExchangeConfigError(
                 f"Token exchange refused this OAuth client ({exc.code}): {detail}")
@@ -542,6 +545,5 @@ def _error_report(exc: urllib.error.HTTPError) -> tuple[str, str]:
         return "", "unparseable error body"
     if not isinstance(parsed, dict):
         return "", "unparseable error body"
-    raw = parsed.get("error")
-    code = raw.strip().lower() if isinstance(raw, str) else ""
-    return code, f"{parsed.get('error', 'unknown')} — {parsed.get('error_description', '')}"
+    detail = f"{parsed.get('error', 'unknown')} — {parsed.get('error_description', '')}"
+    return _error_code(parsed), detail

@@ -513,10 +513,12 @@ def _refresh_raising(monkeypatch, exc):
     (RefreshError("The credentials do not contain the necessary fields need to refresh the "
                   "access token."), RefreshConfigError),            # raised before any request
     (RefreshError("invalid_scope: Bad Request", {"error": "invalid_scope"}), RefreshScopeError),
+    (RefreshError("invalid_scope: Bad Request"), RefreshConfigError),   # the message is never read
     (OSError("connection reset"), RefreshRetryable),
     (ValueError("anything else"), RefreshRetryable),
 ], ids=["no-answer-behind-it", "retryable-first", "server-error",
         "invalid_client", "unauthorized_client", "before-any-request", "invalid_scope",
+        "invalid_scope-message-only",
         "transport", "unclassified"])
 def test_a_refresh_failure_is_one_of_three_kinds(auth, monkeypatch, exc, kind):
     """Raised by google-auth with no answer from Google reaching the
@@ -566,6 +568,11 @@ TOKEN_ANSWERS = [
     ("400-no-error-field", (400, b"{}"), RefreshConfigError),
     ("400-error-not-text", (400, b'{"error": 17}'), RefreshConfigError),
     ("400-json-list", (400, b'["invalid_grant"]'), RefreshRetryable),
+    ("400-json-string", (400, b'"invalid_grant"'), RefreshConfigError),
+    ("400-plain-text", (400, b"invalid_grant: upstream response could not be verified"),
+     RefreshConfigError),
+    ("400-plain-text-scope", (400, b"invalid_scope: upstream response could not be verified"),
+     RefreshConfigError),
     ("timeout", TransportError("read timed out"), RefreshRetryable),
 ]
 
@@ -966,6 +973,33 @@ def test_a_busy_or_failing_token_endpoint_is_retryable(auth, token_endpoint, sta
     token_endpoint.side_effect = _http_error(status)
     with pytest.raises(ExchangeRetryable):
         auth.exchange_code("code-1", REDIRECT)
+
+
+# The code exchange is judged by the same rule as a refresh: only a 4xx
+# answer whose body parses as an object naming the grant spends the code.
+EXCHANGE_ANSWERS = [
+    ("400-invalid_grant", 400, _GRANT_REFUSED, ExchangeTerminal),
+    ("401-invalid_grant", 401, _GRANT_REFUSED, ExchangeTerminal),
+    ("502-invalid_grant", 502, _GRANT_REFUSED, ExchangeRetryable),
+    ("500-invalid_grant", 500, _GRANT_REFUSED, ExchangeRetryable),
+    ("503-invalid_grant", 503, _GRANT_REFUSED, ExchangeRetryable),
+    ("429-invalid_grant", 429, _GRANT_REFUSED, ExchangeRetryable),
+    ("307-invalid_grant", 307, _GRANT_REFUSED, ExchangeConfigError),
+    ("400-invalid_client", 400, b'{"error": "invalid_client"}', ExchangeConfigError),
+    ("400-json-list", 400, b'["invalid_grant"]', ExchangeConfigError),
+    ("400-json-string", 400, b'"invalid_grant"', ExchangeConfigError),
+    ("400-plain-text", 400, b"invalid_grant: upstream response could not be verified",
+     ExchangeConfigError),
+]
+
+
+@pytest.mark.parametrize("status, body, kind", [row[1:] for row in EXCHANGE_ANSWERS],
+                         ids=[row[0] for row in EXCHANGE_ANSWERS])
+def test_only_a_definite_refusal_of_the_code_spends_it(auth, token_endpoint, status, body, kind):
+    token_endpoint.side_effect = _http_error(status, body)
+    with pytest.raises(kind) as caught:
+        auth.exchange_code("code-1", REDIRECT)
+    assert type(caught.value) is kind
 
 
 def test_no_connection_to_the_token_endpoint_is_retryable(auth, token_endpoint):
