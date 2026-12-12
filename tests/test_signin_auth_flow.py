@@ -357,7 +357,8 @@ def test_a_verdict_is_recorded_before_anything_is_done_about_it(signin_world, mo
 
 
 @pytest.mark.parametrize("stop", ["queue_notice", "ack", "discard_staged"])
-def test_a_decision_interrupted_by_a_stop_is_finished_without_asking_google_again(signin_world, stop):
+def test_a_decision_interrupted_by_a_stop_is_finished_without_asking_google_again(signin_world, monkeypatch,
+                                                                                   stop):
     """The recovery decided "no account" and stopped part-way. Google would
     now name the configured account: the next pass must not ask, and must
     finish the decision already written."""
@@ -372,12 +373,38 @@ def test_a_decision_interrupted_by_a_stop_is_finished_without_asking_google_agai
 
     world.google.withholds_account = False
     again = world.restart()
+    monkeypatch.setattr(again.store, "record_verdict", _no_second_verdict)
     asked = len(world.google.refreshes)
     out = world.collect(again)
     assert len(world.google.refreshes) == asked and world.google.identity_calls == ["rt-staged"]
     assert out["messages"] == [T.no_account] and out["promoted"] is False
     assert STAGED_NAME not in world.files() and ACTIVE_NAME not in world.files()
     assert "rt-staged" not in world.held() and world.casa.acked[-1] == flow
+
+
+def _no_second_verdict(*_args, **_kwargs):
+    pytest.fail("a verdict already recorded on the stage was written again")
+
+
+def test_a_recorded_verdict_is_finished_and_the_sign_in_waiting_behind_it_connects(signin_world,
+                                                                                  monkeypatch):
+    """Stopped right after the verdict was written: the next session of the
+    same owner acks the refused flow without writing the verdict again, then
+    stores the sign-in that was waiting."""
+    world = signin_world
+    refused = world.stage("rt-other", account=JO)
+    with world.stop_at(world.store, "record_verdict", after=True), pytest.raises(ProcessStopped):
+        world.recover()
+    assert world.raw("staged")["verdict"]["disposition"] == "wrong_account"
+    waiting = world.attempt("rt-valid")
+    again = world.restart()
+    monkeypatch.setattr(again.store, "record_verdict", _no_second_verdict)
+    out = world.collect(again)
+    assert out == {"status": "ok", "promoted": True, "messages": [
+        T.wrong_account.format(account=JO, configured=OP), CONNECTED]}
+    assert world.casa.acked == [refused, waiting]
+    assert world.store.load_active().flow == waiting and again.active_refresh_token == "rt-valid"
+    assert STAGED_NAME not in world.files()
 
 
 def test_a_wrong_account_verdict_names_the_account(signin_world):
