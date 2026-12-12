@@ -107,6 +107,11 @@
 - The data-only erase's report says the plugin's own data is deleted ("whatever
   else the plugin stored is deleted"), true for a plugin with data of its own
   and for one without.
+- The README lists what a server may import besides `SignIn`
+  (`casa_broker.deposit_file`, `DepositFailed`, `call_id`, `serving`;
+  `durable.durable_write`; `userinfo.account_email`; and
+  `signin.auth.credentials` inside `on_activate` only), each with its
+  precaution, and a test holds the list and the names to each other.
 - An activation whose `on_activate` raised runs `on_leave` (through the same
   guarded path as every leave), so a plugin drops what its hook built before
   it failed. The stored sign-in is kept, and the next call tries again.

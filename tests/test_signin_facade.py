@@ -12,6 +12,7 @@ directories, and use nothing but its public members.
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -702,3 +703,44 @@ def test_a_server_that_imports_the_package_loads_no_test_support(signin_home):
             "print(loaded)\n")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# What a server may import besides `SignIn`, with the README's list beside it.
+SUPPORTED_IMPORTS = {
+    "casa_google_signin.casa_broker.deposit_file",
+    "casa_google_signin.casa_broker.DepositFailed",
+    "casa_google_signin.casa_broker.call_id",
+    "casa_google_signin.casa_broker.serving",
+    "casa_google_signin.durable.durable_write",
+    "casa_google_signin.userinfo.account_email",
+    "signin.auth.credentials",
+}
+SUPPORTED_HEADING = "### What a server may import besides `SignIn`"
+
+
+def readme_supported_imports(readme: str) -> set[str]:
+    """The names in the first column of the README's table under the
+    heading, up to the next heading."""
+    section = readme.split(SUPPORTED_HEADING, 1)[1].split("\n#", 1)[0]
+    return {match.group(1) for match in re.finditer(r"^\| `([^`]+)` \|", section, re.MULTILINE)}
+
+
+def test_what_a_server_may_import_besides_the_facade_is_these_names_and_the_readme_says_so(
+        world, signin_home):
+    """A server needs a few things that are not calls of `SignIn`: handing
+    Casa a file of its own, writing its own files the way the sign-in's are
+    written, the identity function, and the grant's credentials inside
+    `on_activate` for a Google client library run in process. Exactly these
+    exist, and the README lists exactly these."""
+    import importlib
+
+    from casa_google_signin.auth import GoogleAuth
+    for name in SUPPORTED_IMPORTS - {"signin.auth.credentials"}:
+        module, attribute = name.rsplit(".", 1)
+        assert callable(getattr(importlib.import_module(module), attribute)), name
+    assert isinstance(build(world).auth, GoogleAuth)
+    assert isinstance(vars(GoogleAuth)["credentials"], property)
+    if signin_home.in_plugin:
+        return                      # the README stays in the library's repository
+    readme = (signin_home.package.parent.parent / "README.md").read_text(encoding="utf-8")
+    assert readme_supported_imports(readme) == SUPPORTED_IMPORTS

@@ -12,8 +12,11 @@ releases.
 
 ## What a plugin uses
 
-A plugin's server builds one `SignIn` from its configuration and uses nothing
-else of the library at run time.
+A plugin's server builds one `SignIn` from its configuration. At run time it
+uses that object, the configuration classes and errors the package names, and
+the few imports listed under
+[What a server may import besides `SignIn`](#what-a-server-may-import-besides-signin);
+nothing else of the library.
 
 ```python
 from casa_google_signin import McpConfig, PluginConfig, SignIn, ToolNames
@@ -85,6 +88,22 @@ Each serves only a sign-in made by a session with its own address and OAuth
 client, and each checks at every call that the sign-in it serves is still the
 stored one. No path calls Google's revoke endpoint: the plugins share one
 Google Cloud project, and a revoke there ends every plugin's sign-in.
+
+### What a server may import besides `SignIn`
+
+A few things a server needs are not calls of `SignIn`. These are supported,
+each with its precaution, and nothing else outside the package's own names
+is:
+
+| Name | What it is for | Precaution |
+|---|---|---|
+| `casa_google_signin.casa_broker.deposit_file` | Handing Casa a file of the plugin's own (a file staged in Casa's plugin outbox), which Casa sends to the user's chat. | Call it inside `SignIn.serving`, so the file goes under the call that asked for it. It raises `DepositFailed`. |
+| `casa_google_signin.casa_broker.DepositFailed` | What a refused or failed hand-over raises, for `deposit_file` (and setup's own link). | Its `code` is Casa's error code or one of the library's fixed labels, never text Casa or the transport wrote, so it may be shown to the agent. |
+| `casa_google_signin.casa_broker.call_id` | The id of the tool call being served, or `None`. | Known only inside `SignIn.serving`; `None` anywhere else. |
+| `casa_google_signin.casa_broker.serving` | The context manager `SignIn.serving` returns. | Use `SignIn.serving`: it is the same thing, reached through the object the server holds. |
+| `casa_google_signin.durable.durable_write` | Writing a file of the plugin's own as the sign-in's files are written: JSON, created 0600, fsynced, published by rename, the directory fsynced. | It takes no lock: a file that two processes write needs the plugin's own lock around it. Never for the sign-in's own files, which are the library's. |
+| `casa_google_signin.userinfo.account_email` | `PluginConfig.identity` for a plugin whose scopes include `openid` and `userinfo.email`: the address Google verified for the grant. | Passed as the identity and called by the library only. It asks Google, which `on_activate` must not. |
+| `signin.auth.credentials` | The google-auth credentials of the grant in service, for a plugin that drives a Google client library in process (built into its client in `on_activate`). | Read inside `on_activate` only. The object holds the refresh token and the client secret: it is passed to the client library and nowhere else. It is never logged, returned, stored or put in an environment. It is an attribute of `signin.auth`, not of `SignIn`. |
 
 ### What `setup()` answers
 
