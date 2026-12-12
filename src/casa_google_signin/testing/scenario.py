@@ -12,11 +12,14 @@ checks about the whole run (the guard, a spy) is the test's own.
 from __future__ import annotations
 
 import re
+import urllib.parse
 
 from .. import auth_flow, erasure, locks
+from ..auth import AUTH_URI
 from ..auth_flow import STAGE_VERIFY_LIMIT_S, start
 from ..errors import RefreshTerminal
 from ..token_store import ACTIVE_NAME, EPOCH_NAME, STAGED_NAME
+from .fake_casa import state_hash
 from .fixtures import ProcessStopped, SignInWorld
 
 __all__ = ["every_sign_in_path"]
@@ -68,9 +71,12 @@ def every_sign_in_path(world: SignInWorld) -> list[str]:
                 and (len(world.google.exchanges) > before) is exchanged)
 
     # A link, and a first sign-in through it.
-    start(world.auth, world.cb)
+    link = urllib.parse.urlsplit(start(world.auth, world.cb)["auth_url"])
+    carried = urllib.parse.parse_qs(link.query).get("state", [""])
     waiting = world.casa.waiting()
-    step("a link is made", len(waiting) == 1)
+    step("a link is made",
+         link._replace(query="").geturl() == AUTH_URI
+         and len(waiting) == 1 and [state_hash(state) for state in carried] == waiting)
     step("an unused link is left alone",
          world.collect() == {"status": "ok", "messages": [texts.empty_pass], "promoted": False}
          and world.casa.waiting() == waiting)
@@ -82,9 +88,11 @@ def every_sign_in_path(world: SignInWorld) -> list[str]:
          bool(served) and bool(refreshed) and refreshed != served
          and world.google.refreshes[-1] == ("rt-first", world.client))
     files, asked = world.files(), len(world.google.refreshes)
-    world.auth.probe_refresh("rt-first", scopes)
+    with world.writes() as written:
+        world.auth.probe_refresh("rt-first", scopes)
     step("a probe refreshes without writing",
-         world.google.refreshes[asked:] == [("rt-first", world.client)] and world.files() == files)
+         world.google.refreshes[asked:] == [("rt-first", world.client)]
+         and written == [] and world.files() == files)
 
     # Sign-ins that are not connected, each for its own reason.
     flow = world.attempt("rt-other-account", account=JO)
@@ -152,13 +160,18 @@ def every_sign_in_path(world: SignInWorld) -> list[str]:
          world.recover() == "settled" and not staged() and stored() == "rt-third")
     step("and the next collect says so", says(world.collect(), texts.terminal_drop))
     interrupted = world.stage("rt-interrupted", account=JO)
+    stopped = False
     try:
         with world.stop_at(world.cb, "ack"):
             world.recover()
     except ProcessStopped:
-        pass
+        stopped = True
+    # The stop came after the verdict was written on the stage and before
+    # the ack: that is the decision the restarted process has to finish.
+    decided = (stopped and staged() and not acked(interrupted)
+               and (world.raw("staged")["verdict"] or {}).get("disposition") == "wrong_account")
     step("a decision interrupted by a stop is finished later",
-         says(world.collect(world.restart()), texts.wrong_account)
+         decided and says(world.collect(world.restart()), texts.wrong_account)
          and acked(interrupted) and not staged() and stored() == "rt-third")
 
     # A restart, and a sign-in whose activation fails.

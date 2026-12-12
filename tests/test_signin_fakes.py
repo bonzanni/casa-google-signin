@@ -7,16 +7,25 @@ Casa's file moves for mint, collect and ack, what `claimed` means, and that
 a simulated stop is not something the code under test can catch and carry on
 from. (What stands in for Google's account side is pinned in
 `test_signin_auth.py`, next to the classification it feeds.)
+
+The long run through every sign-in path is a tool too: the tests that wrap
+it rely on each of its steps having gone the way it is named. The last
+section breaks one step at a time and checks the run fails there.
 """
+import contextlib
 import json
 
 import pytest
 
+from casa_google_signin import auth_flow, durable
+from casa_google_signin.auth import GoogleAuth
 from casa_google_signin.casa_broker import DepositFailed
 from casa_google_signin.errors import CallbackUnavailable, SignInUnreadable
 from casa_google_signin.locks import collect_lock
+from casa_google_signin.testing import scenario
 from casa_google_signin.testing.fake_casa import FIRST_MINT_TS, MINT_STEP_S, state_hash
 from casa_google_signin.testing.fixtures import ProcessStopped
+from casa_google_signin.testing.scenario import every_sign_in_path
 from casa_google_signin.token_store import ACTIVE_NAME, STAGED_NAME
 
 META = {"kind": "example-oauth", "v": 2, "epoch": 0,
@@ -210,3 +219,62 @@ def test_a_used_link_exchanges_for_the_token_it_was_made_for(signin_world):
     assert world.collect()["promoted"] and world.raw("active")["refresh_token"] == "rt-1"
     assert world.google.exchanges == [(f"code-{flow}", "client-example")]
     assert world.google.grants["rt-1"].account == "operator@example.com"
+
+
+# ── The long run ─────────────────────────────────────────────────────────────
+
+def _the_run_stops_at(world, step: str) -> None:
+    """`every_sign_in_path` fails, at the step named."""
+    with pytest.raises(AssertionError) as failed:
+        every_sign_in_path(world)
+    assert str(failed.value).startswith(f"the step {step!r} did not go as it is named")
+
+
+@pytest.mark.parametrize("link", ["empty", "another-state"])
+def test_the_run_fails_on_a_link_that_does_not_carry_the_state_it_minted(signin_world, monkeypatch, link):
+    """Minting a state at Casa is not a link: the URL handed out has to
+    carry that state."""
+    def start(auth, cb):
+        made = auth_flow.start(auth, cb)
+        return dict(made, auth_url="" if link == "empty" else made["auth_url"] + "x")
+    monkeypatch.setattr(scenario, "start", start)
+    _the_run_stops_at(signin_world, "a link is made")
+
+
+def test_the_run_fails_on_a_probe_that_writes_the_same_bytes_again(signin_world, monkeypatch):
+    """A probe that rewrites the stored sign-in leaves every file as it was,
+    and still wrote."""
+    world = signin_world
+    probe = GoogleAuth.probe_refresh
+
+    def probe_then_rewrite(auth, *args, **kwargs):
+        probe(auth, *args, **kwargs)
+        path = world.dir / ACTIVE_NAME
+        with collect_lock(world.dir):
+            durable.durable_write(path, json.loads(path.read_bytes()))
+    monkeypatch.setattr(GoogleAuth, "probe_refresh", probe_then_rewrite)
+    _the_run_stops_at(world, "a probe refreshes without writing")
+
+
+@pytest.mark.parametrize("first_recovery", ["never-runs", "is-not-stopped"])
+def test_the_run_fails_when_no_decision_was_interrupted(signin_world, monkeypatch, first_recovery):
+    """Without a recovery stopped after its verdict, the pass after the
+    restart makes the decision itself: nothing was finished later."""
+    world = signin_world
+
+    def staged_token():
+        return world.raw("staged")["refresh_token"] if (world.dir / STAGED_NAME).exists() else None
+
+    if first_recovery == "never-runs":
+        recover = world.recover
+
+        def skipping(*args, **kwargs):
+            return "none" if staged_token() == "rt-interrupted" else recover(*args, **kwargs)
+        monkeypatch.setattr(world, "recover", skipping)
+    else:
+        stop_at = world.stop_at
+
+        def not_stopping(*args, **kwargs):
+            return contextlib.nullcontext() if staged_token() == "rt-interrupted" else stop_at(*args, **kwargs)
+        monkeypatch.setattr(world, "stop_at", not_stopping)
+    _the_run_stops_at(world, "a decision interrupted by a stop is finished later")
