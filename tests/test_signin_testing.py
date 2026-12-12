@@ -6,7 +6,10 @@ plugins share. The guard is checked here directly, outside the autouse
 fixture, so a failing teardown can be observed instead of failing this test.
 """
 import http.client
+import os
 import socket
+import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -134,10 +137,44 @@ def test_everything_is_restored_when_the_guard_ends():
     assert before == after
 
 
-def test_the_autouse_fixture_is_active(no_network):
-    with pytest.raises(NetworkBlocked):
-        urllib.request.urlopen("https://oauth2.googleapis.com/token")
-    # This test's own refusal would fail its teardown; clear it, having
-    # seen that the fixture recorded it.
-    assert no_network.attempts == ["https://oauth2.googleapis.com/token"]
-    no_network.attempts.clear()
+# The fixture as a plugin gets it: a conftest that star-imports the fixtures
+# and a test that never names `no_network`. It runs as its own pytest in a
+# subprocess, so its teardown failure is observed here rather than failing
+# this run. The URLs are on this machine: were the fixture ever off, nothing
+# would leave it.
+_INNER_CONFTEST = "from casa_google_signin.testing.fixtures import *  # noqa: F401,F403\n"
+_INNER_TEST = """\
+import urllib.request
+
+
+def test_it():
+    try:
+        urllib.request.urlopen({url!r}, timeout=1)
+    except OSError:
+        pass                     # the code under test hid it
+"""
+
+
+def _run_inner(signin_home, tmp_path, url):
+    (tmp_path / "conftest.py").write_text(_INNER_CONFTEST)
+    (tmp_path / "test_inner.py").write_text(_INNER_TEST.format(url=url))
+    paths = [str(signin_home.package.parent)]
+    if signin_home.vendor is not None:
+        paths.append(str(signin_home.vendor))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("url, words", [
+    ("http://127.0.0.1:9/revoke", "revoke"),
+    ("http://127.0.0.1:9/token", "network"),
+])
+def test_the_fixture_is_autouse_and_fails_a_test_that_swallowed_the_refusal(
+        signin_home, tmp_path, url, words):
+    result = _run_inner(signin_home, tmp_path, url)
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    assert "1 passed, 1 error" in out, out    # the body passed; the teardown failed it
+    assert words in out, out
