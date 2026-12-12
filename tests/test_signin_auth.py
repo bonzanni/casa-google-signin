@@ -578,8 +578,8 @@ TOKEN_ANSWERS = [
 
 
 class _AnsweringEndpoint:
-    """google-auth's own transport answering every token request with one
-    answer, so google-auth's parsing runs for real; counts the requests."""
+    """The token endpoint giving one answer to every request it is sent, so
+    google-auth's parsing runs for real; counts the requests."""
 
     def __init__(self, answer):
         self.answer = answer
@@ -595,13 +595,22 @@ class _AnsweringEndpoint:
 
 @pytest.fixture
 def answering(monkeypatch):
-    """`answering(answer)`: from now on the token endpoint gives `answer`.
-    google-auth's waits between its own retries are skipped."""
+    """`answering(answer)`: from now on the token endpoint gives `answer`, in
+    google-auth's own transport. A request for any other URL is not answered:
+    it goes on to the transport that was installed before. google-auth's
+    waits between its own retries are skipped."""
     monkeypatch.setattr(_exponential_backoff.time, "sleep", lambda _seconds: None)
 
     def install(answer) -> _AnsweringEndpoint:
         endpoint = _AnsweringEndpoint(answer)
-        monkeypatch.setattr(AuthRequest, "__call__", lambda _transport, *a, **k: endpoint(*a, **k))
+        installed = AuthRequest.__call__
+
+        def transport(request, *args, **kwargs):
+            url = args[0] if args else kwargs.get("url")
+            if url == auth_module.TOKEN_URI:
+                return endpoint(*args, **kwargs)
+            return installed(request, *args, **kwargs)
+        monkeypatch.setattr(AuthRequest, "__call__", transport)
         return endpoint
     return install
 
@@ -629,6 +638,18 @@ def test_only_a_definite_refusal_of_the_grant_removes_it(signin_world, answering
     with pytest.raises(kind) as caught:
         world.auth.probe_refresh("rt-1", SCOPES)
     assert type(caught.value) is kind
+
+
+def test_a_programmed_answer_is_given_at_the_token_endpoint_only(answering, no_network):
+    """A refresh sent anywhere else is not answered here: it goes on to the
+    transport that was installed before, where the network guard sees it."""
+    endpoint = answering((400, _GRANT_REFUSED))
+    with pytest.raises(OSError):
+        AuthRequest()(url="https://oauth2.googleapis.com/revoke", method="POST", body=b"token=rt-1")
+    assert endpoint.requests == 0 and len(no_network.revokes) == 1
+    no_network.revokes.clear()                           # recorded as it must be: not this test's failure
+    assert AuthRequest()(url=auth_module.TOKEN_URI, method="POST", body=b"").status == 400
+    assert endpoint.requests == 1
 
 
 def test_the_fake_answers_as_google_auth_classifies(signin_world):
