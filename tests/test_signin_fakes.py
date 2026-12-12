@@ -18,7 +18,7 @@ import json
 import pytest
 
 from casa_google_signin import auth_flow, durable
-from casa_google_signin.auth import GoogleAuth
+from casa_google_signin.auth import AUTH_URI, GoogleAuth
 from casa_google_signin.casa_broker import DepositFailed
 from casa_google_signin.errors import CallbackUnavailable, SignInUnreadable
 from casa_google_signin.locks import collect_lock
@@ -230,13 +230,17 @@ def _the_run_stops_at(world, step: str) -> None:
     assert str(failed.value).startswith(f"the step {step!r} did not go as it is named")
 
 
-@pytest.mark.parametrize("link", ["empty", "another-state"])
+@pytest.mark.parametrize("link", ["empty", "another-state", "another-address"])
 def test_the_run_fails_on_a_link_that_does_not_carry_the_state_it_minted(signin_world, monkeypatch, link):
-    """Minting a state at Casa is not a link: the URL handed out has to
-    carry that state."""
+    """Minting a state at Casa is not a link: the URL handed out has to go
+    to Google's authorization endpoint and carry that state."""
     def start(auth, cb):
         made = auth_flow.start(auth, cb)
-        return dict(made, auth_url="" if link == "empty" else made["auth_url"] + "x")
+        url = made["auth_url"]
+        assert url.startswith(AUTH_URI + "?")
+        broken = {"empty": "", "another-state": url + "x",
+                  "another-address": "https://accounts.example.com/o/oauth2/auth" + url[len(AUTH_URI):]}
+        return dict(made, auth_url=broken[link])
     monkeypatch.setattr(scenario, "start", start)
     _the_run_stops_at(signin_world, "a link is made")
 
@@ -256,14 +260,18 @@ def test_the_run_fails_on_a_probe_that_writes_the_same_bytes_again(signin_world,
     _the_run_stops_at(world, "a probe refreshes without writing")
 
 
-@pytest.mark.parametrize("first_recovery", ["never-runs", "is-not-stopped"])
+@pytest.mark.parametrize("first_recovery", ["never-runs", "is-not-stopped", "fails-at-the-ack"])
 def test_the_run_fails_when_no_decision_was_interrupted(signin_world, monkeypatch, first_recovery):
-    """Without a recovery stopped after its verdict, the pass after the
-    restart makes the decision itself: nothing was finished later."""
+    """Without a recovery stopped after its verdict, nothing was interrupted:
+    the pass after the restart makes the decision itself, or finds it made,
+    or finishes one a failed ack left behind in a process that went on."""
     world = signin_world
 
     def staged_token():
         return world.raw("staged")["refresh_token"] if (world.dir / STAGED_NAME).exists() else None
+
+    def casa_is_away(*args, **kwargs):
+        raise CallbackUnavailable("Casa is restarting")
 
     if first_recovery == "never-runs":
         recover = world.recover
@@ -273,8 +281,10 @@ def test_the_run_fails_when_no_decision_was_interrupted(signin_world, monkeypatc
         monkeypatch.setattr(world, "recover", skipping)
     else:
         stop_at = world.stop_at
+        instead = (contextlib.nullcontext if first_recovery == "is-not-stopped"
+                   else lambda: world.patched(world.cb, "ack", casa_is_away))
 
         def not_stopping(*args, **kwargs):
-            return contextlib.nullcontext() if staged_token() == "rt-interrupted" else stop_at(*args, **kwargs)
+            return instead() if staged_token() == "rt-interrupted" else stop_at(*args, **kwargs)
         monkeypatch.setattr(world, "stop_at", not_stopping)
     _the_run_stops_at(world, "a decision interrupted by a stop is finished later")
