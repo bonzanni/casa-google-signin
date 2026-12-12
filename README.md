@@ -66,8 +66,17 @@ place: the plugin builds there what it derives from the grant. If it raises,
 the process is not in service and nothing is reported as connected. It must
 not call Google. `on_leave` runs each time the process stops serving, because
 the sign-in was erased, replaced by another session's, or is gone: the plugin
-drops there what it built. If it raises, the exception's type is logged (never
-its text) and the call or the erase that left service goes on.
+drops there what it built. If it raises, the call or the erase that left
+service goes on.
+
+Both hooks follow one rule: what a hook raises is named by its type, never by
+its text, in everything the agent is answered and everything logged. The text
+is whatever the plugin put there, a token included. An activation whose hook
+raised answers as one that could not be finished, naming "the on_activate
+hook raised KeyError" where it gives a reason (setup's `unavailable`, the
+collect's message, the log line of the recovery); a product call that adopts
+a newer grant raises `ActivationHookFailed` with that text. A failure of the
+library's own part of an activation keeps its own text.
 
 Several servers of one plugin share a data directory, one per Casa session.
 Each serves only a sign-in made by a session with its own address and OAuth

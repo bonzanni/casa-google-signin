@@ -25,9 +25,9 @@ from . import casa_broker, erasure
 from .auth import GoogleAuth
 from .casa_callback import CasaCallback
 from .config import EraseConfig, McpConfig, PluginConfig, Texts, ToolNames
-from .errors import (ConfirmationRequired, GoogleQuotaExceeded, GoogleSignInNeeded,
-                     GoogleToolError, GoogleUnavailable, GoogleWriteUnconfirmed, NotConnected,
-                     SignInUnreadable)
+from .errors import (ActivationHookFailed, ConfirmationRequired, GoogleQuotaExceeded,
+                     GoogleSignInNeeded, GoogleToolError, GoogleUnavailable,
+                     GoogleWriteUnconfirmed, NotConnected, SignInUnreadable)
 from .google_mcp import GoogleMcp
 from .service import Service
 from .token_store import TokenStore
@@ -36,7 +36,7 @@ __all__ = [
     "SignIn", "__version__",
     "PluginConfig", "ToolNames", "McpConfig", "EraseConfig", "Texts",
     "GoogleMcp",
-    "NotConnected", "SignInUnreadable",
+    "NotConnected", "SignInUnreadable", "ActivationHookFailed",
     "ConfirmationRequired", "GoogleSignInNeeded", "GoogleQuotaExceeded", "GoogleUnavailable",
     "GoogleWriteUnconfirmed", "GoogleToolError",
 ]
@@ -55,8 +55,12 @@ class SignIn:
     Google: an activation can run under the sign-in lock. `on_leave` runs
     each time the process stops serving (the sign-in was erased, replaced
     by another session's, or is gone), after the grant is out: the plugin
-    drops there what it built. If it raises, the exception's type is logged
-    (never its text) and the call or the erase that left service goes on.
+    drops there what it built. If it raises, the call or the erase that
+    left service goes on.
+
+    What either hook raises is named by its type alone, never its text, in
+    every answer and every log line: the text is the plugin's, a token
+    included.
 
     Three read-only facts go with them: `account` (the configured address,
     as the library compares it), `data_dir` and `plugin_root`. None of them

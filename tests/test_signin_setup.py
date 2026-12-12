@@ -578,7 +578,7 @@ def test_a_sign_in_that_cannot_be_brought_into_service_is_unavailable(world):
     result = service.setup()
 
     assert result == no_link(
-        "unavailable", T.setup_not_in_service.format(account=OP, detail="runtime not rebuilt"),
+        "unavailable", T.setup_not_in_service.format(account=OP, detail="the on_activate hook raised RuntimeError"),
         account=OP)
     assert nothing_made(world) and not service.in_service
     assert world.files() == files and lock_is_free(world)

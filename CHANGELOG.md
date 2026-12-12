@@ -98,6 +98,12 @@
   text may hold anything the plugin put there) and stops nothing: the call
   that left service goes on to recover, and a full erase deletes and reports,
   also when the line cannot be written.
+- An `on_activate` hook that raises follows the same rule: the activation
+  raises `ActivationHookFailed`, whose text is "the on_activate hook raised
+  <type>" and which chains nothing of the hook's exception, so setup's
+  `unavailable`, the collect's message and the recovery's log line name the
+  type alone. A failure of the library's own part of an activation keeps
+  its text.
 - `casa_google_signin.testing`: `world.interleave(point, run)` runs another
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and

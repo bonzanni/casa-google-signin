@@ -10,6 +10,7 @@ These tests build the object as a plugin does, on the test world's
 directories, and use nothing but its public members.
 """
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import pytest
 import casa_google_signin
 from casa_google_signin import SignIn, casa_broker
 from casa_google_signin.casa_callback import CasaCallback
-from casa_google_signin.errors import NotConnected
+from casa_google_signin.errors import ActivationHookFailed, NotConnected
 from casa_google_signin.google_mcp import GoogleMcp
 from casa_google_signin.locks import collect_lock, held
 from casa_google_signin.service import Service
@@ -525,6 +526,83 @@ def test_a_full_erase_completes_when_a_failing_leave_hook_cannot_be_logged(world
     assert signin.auth.credentials is None
 
 
+# What a failing `on_activate` says is its own: it must not reach the agent or
+# the log, wherever the activation ran.
+HOOK_TEXT = "hook-said-this"
+
+
+def failing_activate_hook(raises: str, broken: list):
+    """A plugin's `on_activate` that fails while `broken` holds anything."""
+    def build_runtime():
+        if broken:
+            if raises == "Unprintable":
+                raise Unprintable()
+            raise KeyError(HOOK_TEXT)
+    return build_runtime
+
+
+def activate_hook_failed(kind: str) -> str:
+    return f"the on_activate hook raised {kind}"
+
+
+def not_brought_into_service_line(kind: str) -> str:
+    return (f"{EXAMPLE_CONFIG.log_prefix}: could not bring the stored sign-in into service "
+            f"({activate_hook_failed(kind)}); it is kept.\n")
+
+
+@pytest.mark.parametrize("raises", HOOK_FAILURES)
+@pytest.mark.parametrize("path", ["require", "setup", "collect", "takeover", "google_grant"])
+def test_an_activate_hook_that_fails_is_named_by_its_type_alone(world, capsys, path, raises):
+    """Every place an activation runs: the recovery of a call, setup's
+    settle, the collect's promotion, the in-place takeover of the per-call
+    check, and a newer grant adopted when Google is asked. What the agent
+    is answered and what is logged name the type of what the hook raised,
+    never its text, as for `on_leave`."""
+    kind = raises
+    broken = [] if path in ("takeover", "google_grant") else [True]
+    signin = started(world, on_activate=failing_activate_hook(raises, broken))
+    said = []
+    if path == "require":
+        world.active("rt-A")
+        said.append(refusal(signin))
+        assert said == [T.require_kept.format(account=OP)]
+    elif path == "setup":
+        world.active("rt-A")
+        answer = signin.setup()
+        said.append(json.dumps(answer))
+        assert answer["status"] == "unavailable" and answer["instructions"] == \
+            T.setup_not_in_service.format(account=OP, detail=activate_hook_failed(kind))
+    elif path == "collect":
+        signin.setup()
+        world.user_signs_in("rt-A")
+        answer = signin.collect()
+        said.append(json.dumps(answer))
+        assert answer == {"status": "retry_later", "promoted": False,
+                          "messages": [T.activation_failed.format(detail=activate_hook_failed(kind))]}
+    elif path == "takeover":
+        world.active("rt-A")
+        signin.require()
+        world.active("rt-B")                              # replaced by this same session
+        broken.append(True)
+        said.append(refusal(signin))
+        assert said == [T.require_kept.format(account=OP)]
+    else:
+        world.active("rt-A", scopes=SCOPES[:-1])
+        signin.require()                                  # in service on a grant that lacks a scope
+        world.active("rt-B")                              # a newer, complete one is stored
+        broken.append(True)
+        with pytest.raises(ActivationHookFailed) as failed:
+            signin.auth.google_grant()
+        said.append(str(failed.value))
+        assert said == [activate_hook_failed(kind)]
+    assert not signin.auth.in_service and ACTIVE_NAME in world.files()
+    logged = capsys.readouterr().err
+    if path in ("require", "setup", "takeover"):          # each recovered, or took over, first
+        assert not_brought_into_service_line(kind) in logged
+    assert HOOK_TEXT not in logged and not any(HOOK_TEXT in text for text in said)
+    assert "no text for this one" not in logged
+
+
 def test_two_processes_of_one_plugin_each_serve_the_stored_sign_in(world):
     """Two servers on one data directory, as Casa runs them: both serve the
     stored sign-in, and both move to the one that replaces it."""
@@ -548,7 +626,8 @@ def test_the_package_names_what_a_plugin_builds_and_catches():
                        ("NotConnected", errors), ("SignInUnreadable", errors),
                        ("ConfirmationRequired", errors), ("GoogleSignInNeeded", errors),
                        ("GoogleQuotaExceeded", errors), ("GoogleUnavailable", errors),
-                       ("GoogleWriteUnconfirmed", errors), ("GoogleToolError", errors)]:
+                       ("GoogleWriteUnconfirmed", errors), ("GoogleToolError", errors),
+                       ("ActivationHookFailed", errors)]:
         assert getattr(casa_google_signin, name) is getattr(home, name), name
         assert name in casa_google_signin.__all__
     assert "SignIn" in casa_google_signin.__all__ and "__version__" in casa_google_signin.__all__

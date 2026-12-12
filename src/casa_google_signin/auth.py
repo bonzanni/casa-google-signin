@@ -33,8 +33,8 @@ from google.oauth2.credentials import Credentials
 
 from . import records
 from .config import PluginConfig
-from .errors import (ExchangeConfigError, ExchangeRetryable, ExchangeTerminal,
-                     RefreshConfigError, RefreshRetryable, RefreshScopeError,
+from .errors import (ActivationHookFailed, ExchangeConfigError, ExchangeRetryable,
+                     ExchangeTerminal, RefreshConfigError, RefreshRetryable, RefreshScopeError,
                      RefreshTerminal, SignInUnreadable)
 from .records import Credential, Owner
 from .token_store import TokenStore
@@ -406,9 +406,11 @@ class GoogleAuth:
         one.
 
         The process is in service only once the hook has returned. A hook
-        that raises leaves it out of service, and the error reaches the
-        caller: a sign-in whose runtime could not be built is not connected,
-        and its flow must not be acked.
+        that raises leaves it out of service, and ActivationHookFailed
+        reaches the caller, naming the type of what the hook raised and
+        nothing else: a sign-in whose runtime could not be built is not
+        connected, and its flow must not be acked. What is not an Exception
+        (the process being stopped) goes through as it is.
         """
         active_epoch = self.store.epoch() if epoch is None else epoch
         live = credentials or self.credentials_for(cred.refresh_token, cred.scopes)
@@ -421,6 +423,12 @@ class GoogleAuth:
         if self.on_activate is not None:
             try:
                 self.on_activate()
+            except Exception as exc:
+                # The plugin's failure, raised on as its type alone: every
+                # caller puts an activation failure's text in a log line or
+                # an answer, and the hook's text is the plugin's to keep.
+                self.deactivate()
+                raise ActivationHookFailed(type(exc).__name__) from None
             except BaseException:
                 self.deactivate()
                 raise
