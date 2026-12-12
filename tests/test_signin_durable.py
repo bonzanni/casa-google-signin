@@ -80,6 +80,15 @@ def test_a_crash_between_temp_write_and_replace_leaves_the_previous_file_intact(
     assert json.loads(path.read_text()) == {"token": "old"}
 
 
+def test_a_leftover_longer_temp_file_is_overwritten_whole(tmp_path):
+    """A crash before the rename can leave a temp file behind; the next,
+    shorter write must not keep its tail."""
+    path = tmp_path / "f.json"
+    durable.tmp_path(path).write_text("x" * 200)
+    durable.durable_write(path, {"token": "new"})
+    assert json.loads(path.read_text()) == {"token": "new"}
+
+
 def test_a_short_os_write_still_writes_the_whole_payload(tmp_path, monkeypatch):
     real = os.write
     monkeypatch.setattr(durable.os, "write", lambda fd, b: real(fd, bytes(b[:5])))
