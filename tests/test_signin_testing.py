@@ -65,7 +65,14 @@ def test_a_server_on_this_machine_is_reachable_through_every_client(host):
             conn.request("GET", "/http-client")
             assert conn.getresponse().read() == b"local"
             conn.close()
-        guard.check()
+            assert guard.attempts == [] and guard.revokes == []
+            # The same guard refuses another host: it is on, not a no-op.
+            # 192.0.2.1 is a documentation-only address (RFC 5737), never routed.
+            with pytest.raises(NetworkBlocked):
+                requests.get("http://192.0.2.1:9/elsewhere", timeout=1)
+            with pytest.raises(NetworkBlocked):
+                socket.create_connection(("192.0.2.1", 9), timeout=1)
+        assert guard.attempts == ["http://192.0.2.1:9/elsewhere", "192.0.2.1"]   # the lookup
     assert seen == ["GET /urlopen HTTP/1.1", "GET /requests HTTP/1.1", "GET /http-client HTTP/1.1"]
 
 
