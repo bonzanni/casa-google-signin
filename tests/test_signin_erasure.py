@@ -236,39 +236,51 @@ def test_the_plugins_sentence_is_added_to_the_report_of_an_erase_that_ran(hooked
                     "report": (T.erase_data_done if keep_sign_in else T.erase_done) + note}
 
 
+# A plugin's context fails on entry with whatever its own files fail with:
+# a file it may not read, or a disk that does not answer. Each is a file
+# fault, answered with its own reason.
+FILE_FAULTS = pytest.mark.parametrize("fault, reason", [
+    (PermissionError(13, "Permission denied"), "Permission denied"),
+    (OSError(5, "Input/output error"), "Input/output error"),
+], ids=["may-not-read", "disk-error"])
+
+
+@FILE_FAULTS
 @KINDS
-def test_a_plugins_context_that_cannot_be_entered_changes_nothing(hooked, keep_sign_in):
+def test_a_plugins_context_that_cannot_be_entered_changes_nothing(hooked, keep_sign_in, fault, reason):
     """Its own files could not be read: the erase answers as for a directory
     it cannot read, before any lock and any change."""
     world = hooked.world
     _populated(world)
     before = world.files()
-    hooked.fault = ("outer", PermissionError(13, "Permission denied"))
+    hooked.fault = ("outer", fault)
     session = Session(world.auth)
     result = erasure.erase(session, keep_sign_in=keep_sign_in)
-    assert result == {"erasure": "incomplete",
-                      "report": T.erase_uninspectable.format(detail="Permission denied")}
-    assert result["report"].startswith("Nothing was erased: ")
+    assert result == {"erasure": "incomplete", "report": T.erase_uninspectable.format(detail=reason)}
+    assert result["report"].startswith("Nothing was erased: ") and reason in result["report"]
     assert world.files() == before and world.store.epoch() == 0 and session.left == 0
     assert hooked.events == ["outer-in:unlocked"] and not held(world.dir)
 
 
+@FILE_FAULTS
 @KINDS
-def test_a_walk_lock_that_cannot_be_taken_is_incomplete_and_deletes_nothing(hooked, keep_sign_in):
+def test_a_walk_lock_that_cannot_be_taken_is_incomplete_and_deletes_nothing(hooked, keep_sign_in,
+                                                                           fault, reason):
     """After the epoch, in a full erase: the sign-in is already hidden, so
     the answer is not "nothing was erased" but an incomplete erase that says
     nothing could be deleted."""
     world = hooked.world
     _populated(world)
     before = world.files()
-    hooked.fault = ("walk", PermissionError(13, "Permission denied"))
+    hooked.fault = ("walk", fault)
     called = []
     session = Session(world.auth)
     result = erasure.erase(session, keep_sign_in=keep_sign_in, before_delete=lambda: called.append(1))
     text = T.erase_data_incomplete if keep_sign_in else T.erase_incomplete
     assert result == {"erasure": "incomplete", "report": (
-        text.format(items="any file (Permission denied)")
+        text.format(items=f"any file ({reason})")
         + " The example items already sent are not affected.")}
+    assert f"any file ({reason})" in result["report"]
     assert called == [] and not held(world.dir)
     assert hooked.events == ["outer-in:unlocked", "walk-in:locked", "outer-out:unlocked"]
     if keep_sign_in:
