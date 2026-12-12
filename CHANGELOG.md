@@ -88,7 +88,9 @@
   session's whole operation when the code under test reaches a named point
   (a store read, the lock attempt, a write, a call to Google or Casa), and
   `world.suspended(operation, at=point)` holds an operation there with
-  everything it holds; no thread sleeps. `world.service()` and
+  everything it holds; no thread sleeps. A block counts only what the
+  operation it is opened around does, never what the other session does at
+  the point, and fails unless the other operation ran. `world.service()` and
   `world.call()` are a session's `Service` and one product call through it.
 - `casa_google_signin.testing`: every session of the world is a `SignIn`
   (`world.signin()`), `make_signin_world` takes a plugin's `on_activate` and

@@ -48,6 +48,15 @@ one crossing however often google-auth repeats its request to a busy
 endpoint; the exchange leaves through the library's own opener, which the
 Google stand-in hands to `urlopen`, where its point is.
 
+A block observes the operation it is opened around, and nothing else. What
+`run()` does, the other session's operation, crosses the same boundaries: a
+block opened around the first session's operation neither counts those
+crossings nor acts on them, so "this session refreshed" cannot be satisfied
+by the other session's refresh. A block opened inside `run()` observes what
+`run()` does. An operation started with `start()` inside `run()` belongs to
+`run()` until it is held; what it does after `finish()` belongs to where
+`finish()` is called.
+
 `nth` picks the n-th time the point is reached, counted from when the block
 opens (or `start()` is called); `after=True` acts right after the call at the
 point returned instead of just before it; `when(*args, **kwargs)` narrows
@@ -62,6 +71,7 @@ reached, `acted` that the other operation ran there.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import os
@@ -154,6 +164,10 @@ class Hooks:
         self._places = _places(world)
         assert tuple(self._places) == POINTS
         self._listeners: dict[tuple[int, str], list] = {}
+        # The blocks whose `run()` is running now, the innermost last: an
+        # operation of another session, in the middle of the one a block
+        # was opened around.
+        self._running: list = []
         for places in self._places.values():
             for place in places:
                 key = (id(place.target), place.name)
@@ -162,15 +176,33 @@ class Hooks:
                     monkeypatch.setattr(place.target, place.name, self._watched(
                         getattr(place.target, place.name), self._listeners[key]))
 
-    @staticmethod
-    def _watched(real, listeners: list):
+    def inside(self):
+        """The block whose `run()` is running now (the innermost one), or
+        None: whose operation a call made at this moment belongs to."""
+        return self._running[-1] if self._running else None
+
+    @contextlib.contextmanager
+    def running(self, block):
+        """While open, every watched call is part of what `block` runs."""
+        self._running.append(block)
+        try:
+            yield
+        finally:
+            self._running.remove(block)
+
+    def _watched(self, real, listeners: list):
         @functools.wraps(real)
         def watched(*args, **kwargs):
             if not listeners:
                 return real(*args, **kwargs)
             caller = sys._getframe(1).f_globals.get("__name__", "")
+            # A listener is told only of the calls of the operation it was
+            # opened around. What another session does while it runs at a
+            # point is that session's: counted there, a test of "this
+            # session refreshed" would pass when only the other one did.
+            inside = self.inside()
             due = [listener for place, listener in list(listeners)
-                   if listener.due(place, caller, args, kwargs)]
+                   if listener.around is inside and listener.due(place, caller, args, kwargs)]
             for listener in due:
                 if not listener.after:
                     listener.act()
@@ -201,11 +233,13 @@ class _Listener:
         self.nth = nth
         self.after = after
         self._when = when
-        self.reached = 0            # how many times the point was reached while this listened
+        self.around = None          # the block whose `run()` this was opened in; None: the test itself
+        self.reached = 0            # how many times its own operation reached the point
         self.selected = False       # the n-th time came: this is where it acts
         self.acted = False          # it did act there: the other operation ran, or this one is held
 
     def _listen(self) -> None:
+        self.around = self._world.hooks.inside()
         self._world.hooks.add(self.point, self)
 
     def _stop_listening(self) -> None:
@@ -259,7 +293,8 @@ class Interleave(_Listener):
         # session's: raised here it would arrive inside that session's code,
         # which may well catch it and carry on.
         try:
-            self.result = self._run()
+            with self._world.hooks.running(self):
+                self.result = self._run()
         except BaseException as exc:
             self._error = exc
 

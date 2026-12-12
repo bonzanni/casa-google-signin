@@ -99,6 +99,94 @@ def test_nth_picks_which_time(signin_world):
     assert seen == [0, 0, 1, 1] and there.reached == 3
 
 
+# ── A block observes the operation it is opened around, not the other one ────
+
+@pytest.mark.parametrize("opened", ["before-the-interleaving-block", "after-it"])
+@pytest.mark.parametrize("point", ["refresh", "exchange", "write"])
+def test_what_the_other_session_does_at_a_point_is_not_this_operations(signin_world, point, opened):
+    """A block on "refresh" around one session's call says: this session
+    asked Google to refresh. Here it does not: it is in service and is
+    served as it is, while the other session, run in the middle of that
+    call, exchanges a code, refreshes and writes. None of that is the call
+    under test's, so the block fails as never reached."""
+    world = signin_world
+    world.active("rt-A")
+    mine = world.service()
+    mine.require()
+    other = world.restart()
+    world.attempt("rt-B")                               # for the other session to collect
+    asked = (len(world.google.refreshes), len(world.google.exchanges))
+    ran = []
+    watching = lambda: world.interleave(point, lambda: ran.append(point))
+    the_other_session = lambda: world.interleave("active", lambda: world.collect(other), after=True)
+    first, second = ((watching, the_other_session) if opened == "before-the-interleaving-block"
+                     else (the_other_session, watching))
+
+    with pytest.raises(AssertionError, match=f"{point!r} was reached 0 time"):
+        with contextlib.ExitStack() as blocks:
+            opened_blocks = {make: blocks.enter_context(make()) for make in (first, second)}
+            with world.writes() as written:
+                mine.require()
+
+    # The other session did all three, in the middle of this one's call.
+    assert opened_blocks[the_other_session].result["promoted"]
+    assert (len(world.google.refreshes), len(world.google.exchanges)) == (asked[0] + 1, asked[1] + 1)
+    assert ACTIVE_NAME in [write.name for write in written]
+    # This one did none of them, and its block neither counted nor ran.
+    assert ran == [] and opened_blocks[watching].reached == 0
+    assert mine.auth.active_refresh_token == "rt-A" and other.active_refresh_token == "rt-B"
+
+
+def test_nth_counts_the_crossings_of_this_operation_only(signin_world):
+    """The other session's operation reads the epoch three times at this
+    operation's first read. This operation's second read is still its
+    second."""
+    world = signin_world
+    seen = []
+    the_other_session = lambda: [world.store.epoch() for _ in range(3)]
+    with world.interleave("epoch", the_other_session) as first, \
+            world.interleave("epoch", lambda: seen.append("at the second read"), nth=2) as second:
+        world.store.epoch()
+        assert first.acted and second.reached == 1 and seen == []
+        world.store.epoch()
+    assert seen == ["at the second read"] and second.reached == 2
+
+
+def test_a_block_opened_inside_the_other_operation_observes_that_operation(signin_world):
+    """The other session's operation can be given an order of its own: a
+    block it opens is around what it does, and counts that."""
+    world = signin_world
+    seen = []
+
+    def the_other_session():
+        with world.interleave("write", lambda: seen.append(world.store.epoch())) as inner:
+            bump(world)
+        return inner.reached
+
+    with world.interleave("epoch", the_other_session) as there, \
+            world.interleave("write", lambda: seen.append("this operation's write")) as outer:
+        world.store.epoch()
+        assert there.result == 1 and seen == [0] and outer.reached == 0
+        bump(world)                                     # this operation's own write
+    assert seen == [0, "this operation's write"] and outer.reached == 1
+
+
+def test_what_a_suspended_operation_does_while_it_starts_is_not_this_operations(signin_world):
+    """An operation started in the middle of this one runs up to its point
+    there: the epoch it raised on the way is the other session's write."""
+    world = signin_world
+    world.active("rt-A")
+    erase = world.suspended(lambda: world.erase(), at="unlink")
+    ran = []
+    with pytest.raises(AssertionError, match="'write' was reached 0 time"):
+        with world.interleave("write", lambda: ran.append("ran")), \
+                world.interleave("lock", erase.start):
+            with collect_lock(world.dir) as mine:
+                assert mine is False
+    assert ran == [] and world.raw("epoch") == 1          # written, by the erase
+    assert erase.finish()["erasure"] == "complete"
+
+
 def test_a_point_that_is_never_reached_fails_the_test(signin_world):
     world = signin_world
     ran = []
