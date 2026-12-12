@@ -318,6 +318,27 @@ def test_resolve_refuses_an_empty_callback_name_or_uri(tmp_path, field):
         make_cb(spool, root).resolve()
 
 
+def test_resolve_refuses_an_empty_plugin_dir(tmp_path):
+    """An empty plugin_dir would make the spool root itself the plugin's spool."""
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    write_index(spool, root, {**good_payload(), "plugin_dir": ""})
+    with pytest.raises(CallbackUnavailable):
+        make_cb(spool, root).resolve()
+
+
+@pytest.mark.parametrize("field", ["effective", "redirect_uri"])
+@pytest.mark.parametrize("value", [7, ["plg-gmail--oauth"], {"x": 1}])
+def test_resolve_refuses_a_callback_name_or_uri_that_is_not_text(tmp_path, field, value):
+    spool, root = tmp_path / "spool", tmp_path / "plugin"
+    root.mkdir()
+    payload = good_payload()
+    payload["callbacks"]["oauth"][field] = value
+    write_index(spool, root, payload)
+    with pytest.raises(CallbackUnavailable):
+        make_cb(spool, root).resolve()
+
+
 def test_attempts_never_reads_a_hidden_file(tmp_path, monkeypatch):
     """A hidden name is never an attempt record, whatever its suffix."""
     spool, root = tmp_path / "spool", tmp_path / "plugin"
