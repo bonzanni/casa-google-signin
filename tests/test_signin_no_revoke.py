@@ -20,7 +20,7 @@ import urllib.request
 
 import pytest
 
-from casa_google_signin.auth import TOKEN_URI
+from casa_google_signin.auth import TOKEN_URI, GoogleAuth
 from casa_google_signin.testing import is_revoke
 from casa_google_signin.testing.scenario import every_sign_in_path
 from casa_google_signin.userinfo import USERINFO_URL
@@ -28,28 +28,64 @@ from casa_google_signin.userinfo import USERINFO_URL
 JO = "jo@example.org"
 
 
-def test_no_path_asks_google_to_revoke(signin_world, no_network, monkeypatch):
-    """Every path of the sign-in in one run, with every URL it asked for
-    recorded: the token endpoint and the identity endpoint, and nothing
-    else."""
-    world = signin_world
+def _every_path_with_its_urls(world, monkeypatch) -> tuple[list, list]:
+    """Run every path of the sign-in; returns the steps done and every URL
+    asked for through `urlopen`."""
     asked = []
     served = urllib.request.urlopen
 
-    def urlopen(request, *args, **kwargs):
+    def urlopen(*args, **kwargs):
+        # urlopen's own signature: `url` positionally or by keyword, passed
+        # on exactly as it came.
+        request = args[0] if args else kwargs.get("url")
         asked.append(str(getattr(request, "full_url", request)))
-        return served(request, *args, **kwargs)
+        return served(*args, **kwargs)
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    return every_sign_in_path(world), asked
 
-    done = every_sign_in_path(world)
 
+def _only_googles_account_side_was_asked(world, guard, done, asked) -> None:
     assert len(done) > 40                                    # the run really went through its paths
-    assert no_network.revokes == [] and no_network.attempts == []
+    assert guard.revokes == [] and guard.attempts == []
     assert set(asked) == {TOKEN_URI, USERINFO_URL} and not any(is_revoke(url) for url in asked)
     # It reached Google's account side on every kind of call, so "nothing
     # asked" is not the answer of a run that asked for nothing.
     assert len(world.google.refreshes) > 15 and len(world.google.exchanges) > 10
     assert len(world.google.identity_calls) > 8
+
+
+def test_no_path_asks_google_to_revoke(signin_world, no_network, monkeypatch):
+    """Every path of the sign-in in one run, with every URL it asked for
+    recorded: the token endpoint and the identity endpoint, and nothing
+    else."""
+    done, asked = _every_path_with_its_urls(signin_world, monkeypatch)
+    _only_googles_account_side_was_asked(signin_world, no_network, done, asked)
+
+
+@pytest.mark.parametrize("form", ["positional", "keyword"])
+def test_a_revoke_whose_error_is_swallowed_on_one_path_fails_the_run(signin_world, no_network,
+                                                                    monkeypatch, form):
+    """The check has to see a revoke however `urlopen` was called, also when
+    the code that asked caught whatever came back."""
+    probe = GoogleAuth.probe_refresh
+
+    def probe_then_revoke(auth, *args, **kwargs):
+        try:
+            if form == "keyword":
+                urllib.request.urlopen(url="https://oauth2.googleapis.com/revoke", data=b"token=rt-first")
+            else:
+                urllib.request.urlopen("https://oauth2.googleapis.com/revoke", b"token=rt-first")
+        except Exception:
+            pass
+        return probe(auth, *args, **kwargs)
+    monkeypatch.setattr(GoogleAuth, "probe_refresh", probe_then_revoke)
+
+    done, asked = _every_path_with_its_urls(signin_world, monkeypatch)
+    with pytest.raises(AssertionError):
+        _only_googles_account_side_was_asked(signin_world, no_network, done, asked)
+    assert no_network.revokes == ["https://oauth2.googleapis.com/revoke"]
+    assert [url for url in asked if is_revoke(url)] == ["https://oauth2.googleapis.com/revoke"]
+    no_network.revokes.clear()                               # seen, as it must be: not this test's failure
 
 
 @pytest.mark.parametrize("slot", ["active", "staged"])
