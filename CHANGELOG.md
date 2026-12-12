@@ -55,8 +55,12 @@
   waited for (work that is running: nothing was erased, and the lock is let
   go at once); then the epoch; then the plugin's `walk_context`. The
   plugin's work is never left waiting for its own lock behind an erase that
-  is still waiting for the sign-in lock. The README says what the hooks keep
-  to so that no two of these waits are for each other.
+  is still waiting for the sign-in lock. The README says what a plugin keeps
+  to so that none of these waits is for another: the outer context answers
+  at once; the walk lock is an innermost one, which nobody waits under; and
+  what the library runs for the plugin under its locks (`on_activate`,
+  `on_leave`, `before_delete`, `identity`) waits for no lock but an
+  innermost one.
 - `casa_google_signin.testing`: `FakeGoogleAccounts` (google-auth's refresh,
   the token endpoint and userinfo, answered by refresh token and OAuth
   client), `FakeCasa` (the real callback client over a temporary spool, and

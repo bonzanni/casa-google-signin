@@ -72,8 +72,8 @@ failed; the stored sign-in is kept, and the next call tries again. It must
 not call Google. `on_leave` runs each time the process stops serving, because
 the sign-in was erased, replaced by another session's, or is gone: the plugin
 drops there what it built. If it raises, the call or the erase that left
-service goes on. Both can run under the sign-in lock, which limits the locks
-they may wait for: see "The erase and a plugin's own locks".
+service goes on. Both can run under the sign-in lock, so neither waits for a
+lock: see "The erase and a plugin's own locks".
 
 Both hooks follow one rule: what a hook raises is named by its type, never by
 its text, in everything the agent is answered and everything logged. The text
@@ -172,25 +172,41 @@ the erase finds it at step 2. Work is never left waiting for its lock behind
 an erase that has not raised the epoch yet, to run once the erase has
 answered "complete".
 
-What the hooks keep to, so that an erase and the plugin's work never wait
-for each other:
+What the plugin keeps to, so that an erase, a sign-in step and the plugin's
+work never wait for each other:
 
 - `outer_context` answers at once: one attempt at the plugin's lock, never a
   wait, and no call to `require`, `setup`, `collect` or `erase`. The erase
   holds the sign-in lock while it asks.
-- Whoever holds the lock `walk_context` takes does not, while holding it,
-  wait for the sign-in lock (it calls none of the four) or for the lock
-  `outer_context` tries. The erase holds both while it waits for this one.
-- `on_activate` and `on_leave` can run under the sign-in lock, and
-  `on_leave`, in an erase, inside `outer_context`. Neither waits for a lock
-  the plugin holds while it calls the sign-in, the one `outer_context` tries
-  included. Trying such a lock once is fine.
+- The lock `walk_context` takes is an innermost lock: whoever holds it, in
+  any process, waits for nothing while holding it, no other lock and no call
+  to `require`, `setup`, `collect` or `erase`. The erase holds the sign-in
+  lock and `outer_context` while it waits for this one.
+- What the library runs for the plugin under its locks never waits for a
+  lock: one attempt, and it goes on without the lock if that is not free.
+  That is `on_activate` and `on_leave` (both can run under the sign-in lock,
+  `on_leave` in an erase inside `outer_context` too), `before_delete`
+  (inside all three) and `PluginConfig.identity` (under the sign-in lock).
+  None of them calls `require`, `setup`, `collect` or `erase`.
 
-With these, every wait goes one way: for the plugin's own lock holding
-nothing of the sign-in, for the sign-in lock, and last for the walk lock.
-The erase takes the plugin's own lock out of that order, and for that reason
-only tries it. So the plugin's work may hold its own lock while it calls
-`require()`.
+  Which lock it is makes no difference, nor whether the plugin holds it
+  while it calls the sign-in. A writer that takes a lock of its own after
+  `require()` has returned, and then waits for the lock `outer_context`
+  tries, is enough: an `on_leave` that waited for the writer's lock would
+  wait for the writer, and the writer for the erase that runs that
+  `on_leave`.
+
+  The one exception is an innermost lock, as the walk lock is: nobody who
+  holds it waits, so a wait for it ends. `before_delete` already runs inside
+  `walk_context`, and asks for that lock again only if the plugin's lock
+  lets its holder take it twice.
+
+With these, every wait goes one way. The plugin's work waits for its own
+locks, and for the sign-in lock when it calls the sign-in. Whoever holds the
+sign-in lock waits for no lock but an innermost one, and under an innermost
+lock nobody waits. The erase takes the plugin's own lock out of that order,
+and for that reason only tries it. So the plugin's work may hold its own
+lock while it calls `require()`.
 
 ### Testing a plugin
 

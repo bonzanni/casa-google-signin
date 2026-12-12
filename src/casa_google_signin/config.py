@@ -93,7 +93,18 @@ class EraseConfig:
     `walk_context`. Each is let go inside the one taken before it. The two
     contexts keep to the rules below so that no wait of an erase and no wait
     of the plugin's can ever be for each other: the plugin's work may then
-    hold its own lock while it calls the sign-in."""
+    hold its own lock while it calls the sign-in.
+
+    One more rule goes with them, for what the library runs for the plugin
+    under these locks: `on_activate` and `on_leave` (under the sign-in lock;
+    `on_leave` in an erase inside `outer_context` too), an erase's
+    `before_delete` (inside all three) and `PluginConfig.identity` (under
+    the sign-in lock). None of them waits for a lock, whichever it is: one
+    attempt, and on without it if it is not free; and none calls the
+    sign-in. A lock the plugin's work takes only after its call to the
+    sign-in returned is no exception: its holder may be waiting for the lock
+    `outer_context` tries, which the erase that runs the hook holds. The one
+    lock they may wait for is an innermost one, as `walk_context`'s is."""
     # Names in the data directory that no erase deletes, beside the sign-in
     # lock and the epoch: the plugin's own lock files. Never a sign-in file.
     extra_keep: frozenset[str] = frozenset()
@@ -112,10 +123,10 @@ class EraseConfig:
     # What is running, as it fits after "Nothing was erased: ".
     outer_busy_text: str = ""
     # Held around the deletion walk, inside the sign-in lock and
-    # `outer_context`. It may wait for its lock. Whoever else holds that
-    # lock must not, while holding it, wait for the sign-in lock (call the
-    # sign-in) or for the lock `outer_context` tries: the erase holds both
-    # while it waits here.
+    # `outer_context`. It may wait for its lock, which must be an innermost
+    # one: whoever holds it, in any process, waits for nothing while holding
+    # it, no other lock and no call to the sign-in. The erase holds the
+    # sign-in lock and `outer_context` while it waits here.
     walk_context: Callable[[Path], ContextManager] | None = None
     # A sentence added to the report of an erase.
     report_note: str = ""
