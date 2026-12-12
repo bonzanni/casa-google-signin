@@ -243,6 +243,16 @@ def test_proxy_settings_are_cleared_for_the_guard_and_restored_after(monkeypatch
     assert os.environ[name] == "http://127.0.0.1:9"
 
 
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "Https_Proxy"])
+def test_a_proxy_variable_set_while_the_guard_runs_is_gone_after(monkeypatch, name):
+    for existing in list(os.environ):
+        if existing.upper() in _PROXY_NAMES:
+            monkeypatch.delenv(existing)
+    with network_guard():
+        os.environ[name] = "http://127.0.0.1:8"
+    assert name not in os.environ
+
+
 def test_a_name_lookup_for_another_host_is_refused():
     with network_guard() as guard:
         with pytest.raises(NetworkBlocked):
