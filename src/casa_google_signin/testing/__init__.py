@@ -24,6 +24,10 @@ What `network_guard` guarantees, and how:
 
 The guard's `check()` fails on any recorded revoke or refused attempt, also
 when the code under test swallowed the error.
+
+The guard covers the process it runs in. A test that starts a plugin's server
+as a separate process must give it nothing to sign in with, or run the guard
+inside that process too.
 """
 from __future__ import annotations
 
