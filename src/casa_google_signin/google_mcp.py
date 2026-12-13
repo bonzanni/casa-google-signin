@@ -53,9 +53,10 @@ The bearer of the call never reaches a text. Google or the SDK can quote the
 access token a call was made with, so every text of theirs that goes into an
 exception has that exact value replaced by `AccessToken.PLACEHOLDER`: the text of an
 error result, what the SDK raised, the detail of a refusal, and each choice
-of a prompt. A result is returned as Google gave it. What a failed refresh
-says goes into the sentence as it is, and the refresh error does not travel
-with the one raised here.
+of a prompt. What an answer means is judged on the text as Google sent it,
+before the value is replaced. A result is returned as Google gave it. What
+a failed refresh says goes into the sentence as it is, and the refresh error
+does not travel with the one raised here.
 """
 from __future__ import annotations
 
@@ -354,10 +355,12 @@ class GoogleMcp:
     def _outcome(self, result: dict, token: str) -> dict:
         texts = self._config.texts
         if result.get("isError"):
-            text = _without(token, _text(result)) or texts.mcp_tool_error
-            if "RESOURCE_EXHAUSTED" in text:
+            # Judged on Google's own text; the bearer is replaced after, in
+            # what goes into the exception.
+            said = _text(result)
+            if "RESOURCE_EXHAUSTED" in said:
                 raise GoogleQuotaExceeded(texts.mcp_quota)
-            raise GoogleToolError(text)
+            raise GoogleToolError(_without(token, said) or texts.mcp_tool_error)
         structured = result.get("structuredContent")
         if isinstance(structured, dict):
             return structured

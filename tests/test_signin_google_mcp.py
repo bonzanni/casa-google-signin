@@ -1780,6 +1780,21 @@ def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, goog
     _holds_no_bearer(info.value, leak_guard)
 
 
+def test_a_bearer_that_is_part_of_googles_word_for_quota_does_not_hide_the_quota(
+        profile, texts, google, leak_guard):
+    """What an answer means is judged on the text as Google sent it. The
+    bearer is replaced afterwards, in what goes into an exception: replaced
+    first, a bearer that happens to be part of `RESOURCE_EXHAUSTED` would
+    take the word apart and turn the quota into a tool's error."""
+    google.fault("tools/call", "status", status=200, body=_result_exhausted)
+    client = _bearing(profile, google, leak_guard, token="EXHAUSTED")
+    with pytest.raises(GoogleQuotaExceeded) as info:
+        run(client.call(profile.listing, {}))
+    assert type(info.value) is GoogleQuotaExceeded and str(info.value) == texts.mcp_quota
+    assert [c["auth"] for c in google.calls()] == ["Bearer EXHAUSTED"]
+    _holds_no_bearer(info.value, leak_guard, token="EXHAUSTED")
+
+
 def test_a_refusal_quoting_the_bearer_is_reported_without_it(profile, texts, google,
                                                              leak_guard):
     google.fault("tools/call", "status", status=403,
