@@ -153,8 +153,10 @@ class LeakGuard:
             for number, member in enumerate(exc.exceptions, 1):
                 found += self._in_exception(member, f"{where}, member {number}", seen)
         for name in dir(exc):
-            if name.startswith("_") or name in ("args", "exceptions"):
+            if name.startswith("_") or name == "args":
                 continue
+            if name == "exceptions" and isinstance(exc, BaseExceptionGroup):
+                continue                # a group's members, read above
             try:
                 value = getattr(exc, name)
             except Exception:

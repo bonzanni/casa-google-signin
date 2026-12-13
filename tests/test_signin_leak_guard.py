@@ -167,6 +167,25 @@ def test_an_attribute_that_is_another_object_is_read_when_the_test_hands_it_over
     assert ".request" in found(guard, Refused("refused", [Request()]))
 
 
+def test_an_attribute_named_exceptions_is_read_on_anything_but_a_group(guard):
+    """A group's `exceptions` are its members, which are read as members.
+    On any other exception the name is an attribute like the next one: a
+    client library's error that collects what failed carries them there."""
+    class Refused(Exception):
+        def __init__(self, text, exceptions):
+            super().__init__(text)
+            self.exceptions = exceptions
+    assert ".exceptions[1]" in found(guard, Refused("x", ["clean", f"Bearer {SECRET}"]))
+    assert ".exceptions['last']" in found(guard, Refused("x", {"last": SECRET}))
+    said = found(guard, Refused("x", (ConnectionError(f"Bearer {SECRET}"),)))
+    assert ".exceptions[0]: ConnectionError" in said
+    guard.check(Refused("x", ["clean"]), Refused("x", (ConnectionError("clean"),)))
+
+    group = ExceptionGroup("unhandled", [ConnectionError(f"Bearer {SECRET}")])
+    assert ".exceptions" not in found(guard, group)          # read once, as its members
+    guard.check(ExceptionGroup("clean", [ValueError("clean")]))
+
+
 def test_it_is_found_in_an_exceptions_notes(guard):
     error = ValueError("x")
     error.add_note(f"sent with {SECRET}")
