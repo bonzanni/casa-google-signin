@@ -12,9 +12,10 @@ releases.
 
 ## What a plugin uses
 
-A plugin's server builds one `SignIn` from its configuration. At run time it
-uses that object, the configuration classes and errors the package names, and
-the few imports listed under
+A plugin's server builds one `SignIn` from its configuration and reaches the
+sign-in through its eight calls. At run time it uses that object, the
+configuration classes and errors the package names, and the few imports
+listed under
 [What a server may import besides `SignIn`](#what-a-server-may-import-besides-signin);
 nothing else of the library.
 
@@ -50,7 +51,8 @@ async def call(ctx: Context, **kwargs):   # the server's wrapper around every to
 | `setup()` | the setup tool | Answers with a sign-in link handed to Casa, or with why none is needed or can be made now. |
 | `collect()` | the collect tool | Connects a sign-in the user completed. Answers `status`, `messages` and `promoted`. |
 | `erase(keep_sign_in=...)` | the two erase tools | Deletes the plugin's data; with `keep_sign_in=False` also ends the sign-in. `before_delete` is the plugin's own last step before anything is deleted. Answers `erasure` (`complete` or `incomplete`) and `report`. |
-| `google_mcp()` | inside `on_activate` | The client for Google's MCP server. It asks for the grant in service at each call. |
+| `google_mcp()` | inside `on_activate` | The client for Google's MCP server. It asks for the grant in service at each call. See [A call to Google's MCP server](#a-call-to-googles-mcp-server). |
+| `access_token()` | in a product tool, just before a transfer the plugin sends itself | Runs the same check as `require()`, then returns the access token of the grant in service as an `AccessToken`, refreshed when it has expired. `access_token(refresh=True)` asks Google for a new one: for one use, after Google answered 401 to the token. See [The access token](#the-access-token). |
 
 Three read-only properties say what the object was built with:
 
@@ -62,7 +64,8 @@ Three read-only properties say what the object was built with:
 
 None of them is a token, the client secret or the credentials, and the
 object offers no property that is. `config` is the `PluginConfig` it was
-built from.
+built from. The one token the object hands out is the access token, through
+`access_token()`; nothing hands out the refresh token or the client secret.
 
 `on_activate` runs each time a sign-in comes into service, with the grant in
 place: the plugin builds there what it derives from the grant. If it raises,
@@ -105,7 +108,128 @@ is:
 | `casa_google_signin.casa_broker.serving` | The context manager `SignIn.serving` returns. | Use `SignIn.serving`: it is the same thing, reached through the object the server holds. |
 | `casa_google_signin.durable.durable_write` | Writing a file of the plugin's own as the sign-in's files are written: JSON, created 0600, fsynced, published by rename, the directory fsynced. | It takes no lock: a file that two processes write needs the plugin's own lock around it. Never for the sign-in's own files, which are the library's. |
 | `casa_google_signin.userinfo.account_email` | `PluginConfig.identity` for a plugin whose scopes include `openid` and `userinfo.email`: the address Google verified for the grant. | Passed as the identity and called by the library only. It asks Google, which `on_activate` must not. |
+| `casa_google_signin.AccessToken` | The type of what `SignIn.access_token()` returns, for an annotation, and `AccessToken.PLACEHOLDER`, the text that stands where the value was. | A server takes its tokens from `SignIn.access_token()` and builds none itself. What the caller owes the object is under [The access token](#the-access-token). |
 | `signin.auth.credentials` | The google-auth credentials of the grant in service, for a plugin that drives a Google client library in process (built into its client in `on_activate`). | Read inside `on_activate` only. The object holds the refresh token and the client secret: it is passed to the client library and nowhere else. It is never logged, returned, stored or put in an environment. It is an attribute of `signin.auth`, not of `SignIn`. |
+
+### The access token
+
+A plugin that sends bytes to Google itself (a download, an upload) needs the
+access token in its own hands. `signin.access_token()` returns it as an
+`AccessToken`:
+
+```python
+token = signin.access_token()             # NotConnected, GoogleSignInNeeded, GoogleUnavailable
+try:
+    answer = send(url, headers={"Authorization": "Bearer " + token.reveal()})
+except TransferFailed as exc:
+    raise ToolError(token.scrub(str(exc))) from None
+```
+
+The call first runs the check every product tool starts with (`NotConnected`,
+with the same sentences as `require()`), then takes the token as a call to
+Google's MCP server does: refreshed when it has expired, and a grant that
+lacks a configured scope refused before Google is asked (`GoogleSignInNeeded`;
+`GoogleUnavailable` when a refresh settled nothing, as in the table below).
+
+The object keeps the value out of a text made by accident. `str`, `repr` and
+`format` give `<Google access token>`; pickling and copying raise `TypeError`;
+the value is no attribute of the object; two tokens are equal only when they
+are the same object. `reveal()` returns the value. `scrub(text)` returns a
+`str` or `bytes` with every occurrence of the value replaced by the
+placeholder, and raises `TypeError` for anything else, a subclass of either
+included.
+
+It is a guard against accidents, not a boundary: `reveal()` is public, and
+after it the value is the caller's to look after. The caller's part:
+
+- One token per transfer, taken just before it is used. Not one per session
+  and not one per batch.
+- `reveal()` in one place, where the request is built. The value goes into
+  no other variable that outlives the request.
+- Never stored, never put in an environment variable, never returned to the
+  model, in a tool's answer or in an error.
+- Every text that comes back from whatever was given the token (a response
+  body, an error message, the output of a process) passes `scrub` before it
+  is truncated, parsed, logged, raised or returned. Before truncation, because
+  half a token is no longer replaced.
+- A command line that carries the token never reaches a text.
+  `subprocess.CalledProcessError` and `subprocess.TimeoutExpired` print the
+  whole command: catch them and raise something that does not.
+- The token stays valid for up to an hour whatever happens to the sign-in
+  meanwhile: an erase does not end a transfer that already has one. A plugin
+  that wants no erase to run over a transfer holds a lock of its own around
+  each transfer and gives it to the erase as `EraseConfig.outer_context`: an
+  erase that finds a transfer running erases nothing and says so.
+
+### A call to Google's MCP server
+
+`google = signin.google_mcp()`, then `await google.call(tool, arguments,
+confirm="none")`. A call returns Google's result or raises one of the errors
+the package names:
+
+| Error | When |
+|---|---|
+| `ConfirmationRequired` | Google asked for a confirmation this call may not answer. `choices` lists what Google offered. |
+| `GoogleSignInNeeded` | The grant is dead, its OAuth client was refused, it lacks a configured scope, or Google refused the token twice. |
+| `GoogleQuotaExceeded` | Google's MCP server answered 429, or an error naming `RESOURCE_EXHAUSTED`. |
+| `GoogleUnavailable` | Google's MCP server did not answer, answered 5xx or gave a reading tool an answer nobody could read; or a refresh of the token settled nothing: the token endpoint gave no answer, was busy or failing (429, 5xx), or gave an answer that names no error. |
+| `GoogleWriteUnconfirmed` | A tool of `McpConfig.maybe_done_tools` got an answer that does not say whether the change was made. The text is `McpConfig.unconfirmed_text`. |
+| `GoogleToolError` | Google refused the call, or the tool answered with an error. |
+
+A call is judged by the last answer Google gave to it. For a tool of
+`maybe_done_tools`, every 2xx answer that neither is a result nor says the
+request was not run is `GoogleWriteUnconfirmed`: an unreadable body, a
+`result` that is no object, an unknown `resultType`, an internal or
+server-defined JSON-RPC error, an answer that holds an `error` beside a
+`result` that is not a completed one (a completed result is the outcome,
+whatever stands beside it). The answers that say "not run" are an input-required result and
+the JSON-RPC errors for a request that never reached the tool (parse error,
+invalid request, method not found, invalid params, and the protocol's own
+pre-dispatch refusals).
+
+Two options of `McpConfig` are for a plugin that needs them; left out, a
+call behaves as described above:
+
+| Option | Default | What it changes |
+|---|---|---|
+| `unanswered_write_is_unconfirmed` | `False` | With `True`, a tool of `maybe_done_tools` whose call got no answer at all, or a 5xx, raises `GoogleWriteUnconfirmed` instead of `GoogleUnavailable` with `check_suffix`. Not when the request never left this machine (no connection to Google could be made, directly or through a proxy), and not when the body of the 5xx says the request was not run (as above): those stay `GoogleUnavailable`. |
+| `confirm_modes` | `frozenset({"once", "always"})` | The `confirm` modes a call may use beside `"none"`. A call with a mode left out is a `ValueError` before the grant is asked for a token and before anything is sent. `frozenset()` is a plugin that never answers a confirmation. |
+
+### What the library's texts promise
+
+Two things hold for every error the library raises:
+
+- **The MCP client's error texts never carry the bearer of the call.** Google,
+  or the MCP SDK, can quote the access token a call was made with. Wherever
+  such a text goes into an exception, that exact value is replaced by
+  `<Google access token>`: the text of a tool's error result, what the SDK
+  raised (in the "did not answer" sentence and in the detail of a refusal),
+  and each choice of `ConfirmationRequired`. The value replaced is the one
+  the call was made with, whoever supplied the grant.
+- **No library error carries another exception.** Where the library turns a
+  failure of google-auth, of the HTTP client, of the file system or of the
+  plugin's `identity` into one of its own errors, that error has no
+  `__cause__` and its context is suppressed, so a rendered traceback prints
+  the library's error alone. What is worth keeping of the failure is in the
+  error's own text. Of a failure of the plugin's `identity` that is its type
+  and nothing else ("the identity check failed (RefreshError)"): the text
+  of what an identity call raised can be a client library's, with the token
+  endpoint's answer in it.
+
+Not promised:
+
+- That any other text is free of secrets. Google's descriptions of a
+  token-endpoint error and the text of a transport failure are quoted as
+  they come. So is whatever a plugin's own callbacks return or raise where
+  the library quotes it, a file path, and a notice kept for a later call.
+- A successful result of a call to Google's MCP server: it is returned as
+  Google gave it.
+- What google-auth and the MCP SDK log themselves. Do not enable DEBUG for
+  them in production. The SDK logs an answer it cannot parse, with the error
+  that quotes it, at ERROR.
+- Reporters that render local variables, or the objects of the dependencies,
+  instead of the exception's text.
+- Anything after `AccessToken.reveal()`.
 
 ### What `setup()` answers
 
@@ -256,6 +380,58 @@ def world(make_signin_world):
 - `every_sign_in_path(world)` (`casa_google_signin.testing.scenario`) is one
   run through each way a sign-in can go, the setup tool's answers included,
   for a check that must hold on all of them.
+- `world.leak_guard` knows every refresh token and access token
+  `world.google` issued. `world.leak_guard.check(thing, ...)` fails when one
+  of them is in a text, in an exception (what it says, its arguments, its
+  public attributes that are texts or containers, its cause, its context
+  unless suppressed, the members of a group), in a container or in the
+  `repr` of any other object. See "The leak guard".
+
+#### The leak guard
+
+A plugin runs its whole suite under the guard with one fixture in its
+`conftest.py`:
+
+```python
+@pytest.fixture(autouse=True)
+def no_leaks(leak_guard):
+    yield
+```
+
+While a test uses `leak_guard`:
+
+- every log record that reaches the root logger is read as it is emitted:
+  its message, its arguments, the fields a caller added, the exception it
+  was logged with. A record holding a remembered value fails the test at
+  teardown; nothing is raised where the record is logged.
+- the stdout and stderr pytest captured for the test are read, phase by
+  phase. Output holding a remembered value fails the phase that printed it.
+- a test marked `xfail` is not excused. A remembered value it printed or
+  logged is reported as a failure, not as the expected one, and the run
+  ends with a status that is not 0. Without one, an expected failure, an
+  unexpected pass and a skip are reported as pytest has them.
+- `leak_guard.remember(value)` adds a value the test made up itself (the
+  token of a grant it built, a secret in a stubbed answer), and
+  `leak_guard.check(...)` looks into what the test hands it. `leak_guard`
+  and `world.leak_guard` are the same object. A stand-in for Google that a
+  test builds itself takes it as `FakeGoogleAccounts(leak_guard=...)`.
+
+What the guard does not see:
+
+- output the test read itself (`capsys`, `capfd`): pytest reports none of
+  it. The test passes the text it read to `check`.
+- an exception the test caught (`pytest.raises`). The test passes it to
+  `check`.
+- an attribute of an exception that is neither a text nor a container (the
+  request or the response an HTTP error carries). The test passes that
+  object to `check`, which reads it through its `repr`.
+- a logger that does not propagate to the root and has a handler of its own.
+- warnings.
+- anything when pytest runs with capture off (`-s`), as far as output goes.
+
+It looks for exact values, so it knows nothing of a token it was not told
+about, and nothing of a token cut in half. A traceback is read for what each
+exception says, not for its source lines: those quote the test's own code.
 
 #### Names a plugin's tests use
 
@@ -271,6 +447,7 @@ place each:
 | `SIGN_IN_FILES` | `casa_google_signin.testing` | The names of the sign-in files a data-only erase keeps (the stored sign-in, the stage, the notices); it also keeps the epoch and the lock file. |
 | `notice_key(flow, disposition)` | `casa_google_signin.testing` | The key a queued notice is filed under, for a test that arranges or reads one. |
 | `FakeGoogleAccounts`, `FakeCasa` | `casa_google_signin.testing` | The stand-ins for Google's account side and for Casa, for a test that builds them itself (two sessions with fresh server modules) rather than through the world. |
+| `LeakGuard` | `casa_google_signin.testing` | The class of `leak_guard` and `world.leak_guard`, for a test that wants a guard apart from the test's own (one that remembers a value the test prints on purpose). |
 | `AUTH_SLOT` | `casa_google_signin.testing` | The key of `setup()`'s link and the slot it is handed to Casa in, `"auth_url"`, for a test that compares the plugin's manifest with it. |
 | `REASONS` | `casa_google_signin.casa_callback` | The reasons Casa may keep the callback route closed, as the unavailable sentence lists them, for a plugin's README test. |
 | `RECOVERY_WAIT_S` | `casa_google_signin.service` | How long a call waits for another process's sign-in work (20 s). Patched there. |
@@ -303,7 +480,7 @@ change nothing, and nothing would say so.
 From a clean checkout of this repository at the release tag:
 
 ```bash
-git checkout v0.1.0
+git checkout v0.2.0
 python tools/vendor.py copy /path/to/plugin
 ```
 
