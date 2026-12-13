@@ -77,7 +77,8 @@ New, for a plugin that asks for it (Google Drive):
   `leak_guard` fixture. The guard knows every token the world's Google
   issued and fails a test when one is in a log record that reaches the root
   logger, in the output pytest captured, or in what the test hands to
-  `check`. `FakeGoogleAccounts` takes the guard it registers with
+  `check`. A test marked `xfail` fails on it like any other.
+  `FakeGoogleAccounts` takes the guard it registers with
   (`leak_guard=`). The library's own tests run under it; a plugin opts in
   with one autouse fixture. `from casa_google_signin.testing.fixtures import
   *` now also brings one pytest hook (`pytest_runtest_makereport`), which

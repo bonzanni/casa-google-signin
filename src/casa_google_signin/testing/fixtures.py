@@ -26,7 +26,7 @@ from .example import EXAMPLE_CONFIG
 from .fake_casa import FakeCasa, state_hash
 from .fake_google_accounts import FakeGoogleAccounts
 from .interleave import Hooks, Interleave, Suspended
-from .leak_guard import LeakGuard
+from .leak_guard import _FOUND, LeakGuard
 
 __all__ = ["no_network", "signin_world", "make_signin_world", "leak_guard",
            "pytest_runtest_makereport"]
@@ -61,15 +61,21 @@ def leak_guard(request) -> LeakGuard:
     with guard._watching():
         yield guard
     if guard.leaks:
-        raise AssertionError("the leak guard found a value it remembers in "
-                             + "; ".join(guard.leaks))
+        raise AssertionError(_FOUND + "; ".join(guard.leaks))
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """Reads the stdout and stderr pytest captured in this phase of a test
     that runs under the leak guard, and fails the phase on a remembered
-    value. (Output a test read itself with `capsys` is not in the report.)"""
+    value. (Output a test read itself with `capsys` is not in the report.)
+
+    A leak fails a test marked xfail too. pytest counts no failure for a
+    report that says the failure was expected (`wasxfail`), and it takes
+    an error at the teardown of such a test, the `leak_guard` fixture's
+    for a log record included, for the expected failure. So a report with
+    a leak is made a plain failure: the run ends with a status that is not
+    0. Without a leak a report is left as pytest made it."""
     outcome = yield
     report = outcome.get_result()
     if not item.stash.get(_WATCHED, False) or getattr(report, "_leak_guard_read", False):
@@ -80,13 +86,20 @@ def pytest_runtest_makereport(item, call):
              for stream in ("stdout", "stderr") if name == f"Captured {stream} {report.when}"
              for said in [guard._output(f"the captured {stream} of the {report.when}", text)]
              if said]
-    if not found:
+    # What the fixture raised on at its teardown: the report of that phase
+    # already says it, unless pytest took the error for an expected failure.
+    logged = report.when == "teardown" and bool(guard.leaks)
+    if not found and not logged:
         return
+    if hasattr(report, "wasxfail"):
+        del report.wasxfail             # an expected failure does not excuse a leak
     if report.outcome == "failed":
-        report.sections.append(("leak guard", "\n".join(found)))
+        if found:
+            report.sections.append(("leak guard", "\n".join(found)))
     else:
         report.outcome = "failed"
-        report.longrepr = "\n".join(found)
+        if found or not report.longrepr:
+            report.longrepr = "\n".join(found or [_FOUND + "; ".join(guard.leaks)])
 
 _SLOT_FILES = {
     "active": token_store.ACTIVE_NAME,

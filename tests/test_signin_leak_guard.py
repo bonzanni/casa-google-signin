@@ -482,6 +482,146 @@ def test_fails_and_prints(leak_guard):
     assert "assert 1 == 2" in out and "the leak guard found" in out
 
 
+# A test marked xfail. pytest counts no failure for a report that says the
+# failure was expected, and it takes an error at the teardown of such a test
+# for the expected failure too: either way the run would end with status 0.
+
+_LEAKS_UNDER_XFAIL = {
+    "fails-and-prints": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer", SECRET)
+    assert 1 == 2
+""", dict(failed=1), "the captured stdout of the call"),
+    "fails-and-logs": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    logging.getLogger("plugin.transfer").warning("sent with " + SECRET)
+    assert 1 == 2
+""", dict(xfailed=1, errors=1), "a log record of plugin.transfer"),
+    "passes-and-prints": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer", SECRET, file=sys.stderr)
+""", dict(failed=1), "the captured stderr of the call"),
+    "passes-and-logs": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    logging.getLogger("plugin.transfer").warning("sent with " + SECRET)
+""", dict(xpassed=1, errors=1), "a log record of plugin.transfer"),
+    "strict-passes-and-prints": ("""
+@pytest.mark.xfail(strict=True)
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer", SECRET)
+""", dict(failed=1), "the captured stdout of the call"),
+    "strict-passes-and-logs": ("""
+@pytest.mark.xfail(strict=True)
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    logging.getLogger("plugin.transfer").warning("sent with " + SECRET)
+""", dict(failed=1, errors=1), "a log record of plugin.transfer"),
+    "says-xfail-itself-after-printing": ("""
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer", SECRET)
+    pytest.xfail("known")
+""", dict(failed=1), "the captured stdout of the call"),
+    "says-xfail-itself-after-logging": ("""
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    logging.getLogger("plugin.transfer").warning("sent with " + SECRET)
+    pytest.xfail("known")
+""", dict(xfailed=1, errors=1), "a log record of plugin.transfer"),
+    "fails-and-a-fixture-prints-at-teardown": ("""
+@pytest.fixture
+def printing_late(leak_guard):
+    leak_guard.remember(SECRET)
+    yield
+    print("left with " + SECRET)
+
+@pytest.mark.xfail
+def test_it(printing_late):
+    assert 1 == 2
+""", dict(xfailed=1, errors=1), "the captured stdout of the teardown"),
+}
+
+
+@pytest.mark.parametrize("source, outcomes, where", list(_LEAKS_UNDER_XFAIL.values()),
+                         ids=list(_LEAKS_UNDER_XFAIL))
+def test_a_leak_in_a_test_marked_xfail_fails_the_run(suite, source, outcomes, where):
+    """An expected failure does not excuse a leak: printed or logged, it is
+    reported as a failure pytest counts, and the run ends with a status
+    that is not 0."""
+    result = suite(source)
+    result.assert_outcomes(**outcomes)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    out = result.stdout.str()
+    assert "the leak guard found" in out and where in out
+
+
+_CLEAN = {
+    "xfail": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer <Google access token>")
+    logging.getLogger("plugin").warning("sent")
+    assert 1 == 2
+""", dict(xfailed=1), pytest.ExitCode.OK),
+    "xfail-never-run": ("""
+@pytest.mark.xfail(run=False)
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print(SECRET)
+""", dict(xfailed=1), pytest.ExitCode.OK),
+    "xfail-said-by-the-test": ("""
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    pytest.xfail("known")
+""", dict(xfailed=1), pytest.ExitCode.OK),
+    "xpass": ("""
+@pytest.mark.xfail
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer <Google access token>")
+    logging.getLogger("plugin").warning("sent")
+""", dict(xpassed=1), pytest.ExitCode.OK),
+    "xpass-strict": ("""
+@pytest.mark.xfail(strict=True)
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer <Google access token>")
+""", dict(failed=1), pytest.ExitCode.TESTS_FAILED),
+    "skip": ("""
+@pytest.mark.skip(reason="not here")
+def test_marked(leak_guard):
+    leak_guard.remember(SECRET)
+    print(SECRET)
+
+def test_it(leak_guard):
+    leak_guard.remember(SECRET)
+    print("Bearer <Google access token>")
+    pytest.skip("not here")
+""", dict(skipped=2), pytest.ExitCode.OK),
+}
+
+
+@pytest.mark.parametrize("source, outcomes, status", list(_CLEAN.values()), ids=list(_CLEAN))
+def test_a_clean_xfail_xpass_or_skip_keeps_its_outcome(suite, source, outcomes, status):
+    """Without a leak the guard changes nothing: an expected failure is one,
+    an unexpected pass is one (a failure when strict, as pytest has it), a
+    skip is a skip."""
+    result = suite(source)
+    result.assert_outcomes(**outcomes)
+    assert result.ret == status
+    assert "the leak guard found" not in result.stdout.str()
+
+
 def test_output_the_test_read_itself_is_not_seen_unless_it_is_checked(suite):
     """A stated gap: pytest reports no section for what `capsys` took. The
     test passes what it read to `check`."""

@@ -405,6 +405,10 @@ While a test uses `leak_guard`:
   teardown; nothing is raised where the record is logged.
 - the stdout and stderr pytest captured for the test are read, phase by
   phase. Output holding a remembered value fails the phase that printed it.
+- a test marked `xfail` is not excused. A remembered value it printed or
+  logged is reported as a failure, not as the expected one, and the run
+  ends with a status that is not 0. Without one, an expected failure, an
+  unexpected pass and a skip are reported as pytest has them.
 - `leak_guard.remember(value)` adds a value the test made up itself (the
   token of a grant it built, a secret in a stubbed answer), and
   `leak_guard.check(...)` looks into what the test hands it. `leak_guard`
