@@ -33,6 +33,13 @@ _FOUND = "the leak guard found a value it remembers in "
 # formatter keeps on the record. The exception itself is read instead.
 _RENDERED = frozenset({"exc_text", "stack_info"})
 
+# What one look has read already, by `id`: each exception and container
+# once, however they refer to each other. The object is kept beside its
+# `id` until the look is over. An `id` names an object only while it lives,
+# and a container a property built for the asking would otherwise be gone
+# before the next one is made, perhaps in its place and under its `id`.
+_Seen = dict[int, object]
+
 
 class _Records(logging.Handler):
     """Hands every record it is given to its guard. It never raises where
@@ -79,7 +86,7 @@ class LeakGuard:
         its context unless suppressed, and the members of a group, each
         exception once. A dict, list, tuple or set is searched through. Any
         other object is read through its `repr`."""
-        seen: set[int] = set()
+        seen: _Seen = {}
         found = [where for number, thing in enumerate(things, 1)
                  for where in self._find(thing, f"thing {number}", seen)]
         if found:
@@ -90,7 +97,7 @@ class LeakGuard:
     def _holds(self, text: str) -> bool:
         return any(value in text for value in self._texts)
 
-    def _find(self, thing, where: str, seen: set[int]) -> list[str]:
+    def _find(self, thing, where: str, seen: _Seen) -> list[str]:
         if thing is None or not self._texts:
             return []
         kind = type(thing)
@@ -107,7 +114,7 @@ class LeakGuard:
         if issubclass(kind, (dict, list, tuple, set, frozenset)):
             if id(thing) in seen:
                 return []
-            seen.add(id(thing))
+            seen[id(thing)] = thing
             if issubclass(kind, dict):
                 return self._in_dict(thing, where, seen)
             if issubclass(kind, (list, tuple)):
@@ -121,7 +128,7 @@ class LeakGuard:
             return []                   # nothing to read
         return [f"{where} (the repr of a {kind.__name__})"] if self._holds(text) else []
 
-    def _in_dict(self, thing: dict, where: str, seen: set[int]) -> list[str]:
+    def _in_dict(self, thing: dict, where: str, seen: _Seen) -> list[str]:
         found = []
         for key, value in thing.items():
             in_key = self._find(key, f"{where} (a key)", seen)
@@ -130,10 +137,10 @@ class LeakGuard:
             found += self._find(value, f"{where}[...]" if in_key else f"{where}[{key!r}]", seen)
         return found
 
-    def _in_exception(self, exc: BaseException, where: str, seen: set[int]) -> list[str]:
+    def _in_exception(self, exc: BaseException, where: str, seen: _Seen) -> list[str]:
         if id(exc) in seen:
             return []
-        seen.add(id(exc))
+        seen[id(exc)] = exc
         where = f"{where}: {type(exc).__name__}"
         found = []
         for label, read in (("str()", str), ("repr()", repr),
@@ -181,7 +188,7 @@ class LeakGuard:
             message = ""                # arguments that do not fit: read apart, below
         if self._holds(message):
             found.append(f"{where}, its message")
-        seen: set[int] = set()
+        seen: _Seen = {}
         for name, value in list(vars(record).items()):
             if name not in _RENDERED:
                 found += self._find(value, f"{where}, {name}", seen)

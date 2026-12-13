@@ -10,6 +10,7 @@ The class is tested directly. The fixture and the report hook are tested as
 a plugin's suite meets them: in a pytest run of its own.
 """
 import logging
+import weakref
 
 import pytest
 
@@ -184,6 +185,58 @@ def test_an_attribute_named_exceptions_is_read_on_anything_but_a_group(guard):
     group = ExceptionGroup("unhandled", [ConnectionError(f"Bearer {SECRET}")])
     assert ".exceptions" not in found(guard, group)          # read once, as its members
     guard.check(ExceptionGroup("clean", [ValueError("clean")]))
+
+
+@pytest.mark.parametrize("make", [lambda value: [value], lambda value: (value, "x"),
+                                  lambda value: {"detail": value}, lambda value: {value}],
+                         ids=["list", "tuple", "dict", "set"])
+def test_a_container_made_for_the_asking_is_not_taken_for_one_seen_before(guard, make):
+    """A property that builds its answer hands over a temporary. Let go of
+    while the check still runs, it leaves its place, and its `id`, to the
+    next one made, which would then pass for a container already read."""
+    class Refused(Exception):
+        @property
+        def first(self):
+            return make("clean")
+
+        @property
+        def second(self):
+            return make("clean")
+
+        @property
+        def third(self):
+            return make(SECRET)
+    assert ".third" in found(guard, Refused("refused"))
+
+
+def test_what_a_check_has_read_is_kept_until_the_check_returns(guard):
+    """Not only its `id`, which is the object's for as long as it lives:
+    while a check runs, every container it has read is still there."""
+    class Made(list):
+        """A list a weak reference can watch."""
+
+    made, still_there = [], []
+
+    def fresh(*members):
+        answer = Made(members)
+        made.append(weakref.ref(answer))
+        return answer
+
+    class Refused(Exception):
+        @property
+        def first(self):
+            return fresh("clean")
+
+        @property
+        def second(self):
+            return fresh("clean")
+
+        @property
+        def third(self):
+            still_there.append([watched() is not None for watched in made])
+            return fresh(SECRET)
+    assert ".third" in found(guard, Refused("refused"))
+    assert still_there == [[True, True]]
 
 
 def test_it_is_found_in_an_exceptions_notes(guard):
