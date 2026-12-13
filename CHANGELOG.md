@@ -12,12 +12,12 @@ code (Google Calendar, Gmail):
   a 2xx that settles nothing raises `GoogleWriteUnconfirmed`, where 0.1.0
   raised `GoogleToolError` ("refused (HTTP 200)"): a `result` that is no
   object, a result with an unknown `resultType`, an internal or
-  server-defined JSON-RPC error. None of them says whether Google made the
-  change. A 2xx that says the request was not run stays a refusal: an
-  input-required result, and the JSON-RPC errors parse error, invalid
-  request, method not found, invalid params, header mismatch, missing
-  required client capability and unsupported protocol version. A reading
-  tool is answered as before.
+  server-defined JSON-RPC error, an answer that holds both a `result` and
+  an `error`. None of them says whether Google made the change. A 2xx that
+  says the request was not run stays a refusal: an input-required result,
+  and the JSON-RPC errors parse error, invalid request, method not found,
+  invalid params, header mismatch, missing required client capability and
+  unsupported protocol version. A reading tool is answered as before.
 - A call is judged by its last `tools/call` answer also when an earlier one
   was a confirmation prompt the client's response record could not read and
   the SDK answered. 0.1.0 reported such a call as unconfirmed whatever came

@@ -1217,6 +1217,11 @@ def _rpc_error(code):
     return _reply(error={"code": code, "message": "not this time"})
 
 
+# Each member alone says the request was not run; an answer that holds both
+# is no JSON-RPC response, and says nothing.
+_RESULT_AND_ERROR = _reply(result={"resultType": "input_required"},
+                           error={"code": -32602, "message": "not this time"})
+
 _S401 = dict(kind="status", status=401, body=_401_body)
 _S429 = dict(kind="status", status=429)
 _S503 = dict(kind="status", status=503)
@@ -1358,6 +1363,11 @@ _OUTCOMES = [
      _google(_s200(_rpc_error(UNSUPPORTED_PROTOCOL_VERSION))), "refused-200"),
     ("2xx-jsonrpc-invalid-params-in-bare-cr-framing",
      _google(_s200(_rpc_error(-32602), sse_eol="\r")), "refused-200!"),
+    ("2xx-result-and-error", _google(_s200(_RESULT_AND_ERROR)),
+     ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
+    ("2xx-result-and-error-in-bare-cr-framing",
+     _google(_s200(_RESULT_AND_ERROR, sse_eol="\r")),
+     ("unconfirmed", "unconfirmed", "refused-200!", "refused-200!")),
     # 401: one forced refresh, one retry, judged by its own answers.
     ("401-then-refresh-refused", _refresh_fails("invalid_grant"), "sign-in-dead"),
     ("401-then-refresh-fails-for-now", _refresh_fails("temporarily_unavailable"),
@@ -1541,6 +1551,27 @@ def test_any_other_2xx_error_leaves_a_write_unconfirmed(profile, google, client,
     with pytest.raises(GoogleWriteUnconfirmed) as info:
         run(client.call(profile.write, dict(_SEND)))
     assert str(info.value) == profile.config.mcp.unconfirmed_text
+
+
+_INPUT_REQUIRED = {"resultType": "input_required"}
+_NOT_PROCESSED = {"code": -32602, "message": "not this time"}
+
+
+@pytest.mark.parametrize("result", [_INPUT_REQUIRED, {"resultType": "mystery"}, {}, 5, None],
+                         ids=["input-required", "unknown-type", "empty", "number", "null"])
+@pytest.mark.parametrize("error", [_NOT_PROCESSED, {"code": -32603, "message": "internal"},
+                                   5, None],
+                         ids=["not-processed", "internal", "number", "null"])
+def test_an_answer_with_both_a_result_and_an_error_does_not_say_it_was_not_run(result, error):
+    """JSON-RPC answers with one or the other. An answer holding both
+    members is not one whose word can be taken, whatever each holds."""
+    answer = {"jsonrpc": "2.0", "id": 1, "result": result, "error": error}
+    assert google_mcp._says_not_run(answer) is False
+
+
+def test_each_member_alone_says_the_request_was_not_run():
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": _INPUT_REQUIRED}) is True
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "error": _NOT_PROCESSED}) is True
 
 
 def test_a_quota_error_on_a_2xx_is_still_the_quota_for_a_write(profile, texts, google, client):

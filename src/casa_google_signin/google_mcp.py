@@ -34,8 +34,9 @@ From here the last `tools/call` exchange of the attempt decides alone:
 9. 2xx for a writing tool, unless the answer says the request was not run
    (an input-required result, or a JSON-RPC error whose code is one of
    `_NOT_RUN_CODES`): unconfirmed. An unreadable body, a `result` that is
-   no object, an unknown `resultType`, an internal or server-defined error:
-   none of them says whether Google made the change.
+   no object, an unknown `resultType`, an internal or server-defined error,
+   an answer that holds both a `result` and an `error`: none of them says
+   whether Google made the change.
 10. 2xx, unreadable, for any other tool: unavailable.
 11. Anything else: Google refused the call.
 
@@ -227,8 +228,9 @@ def _completed(exchange: _Exchange) -> dict | None:
 def _says_not_run(message: dict | None) -> bool:
     """Whether a tools/call answer says the request was not run: it asks for
     input first, or it is a JSON-RPC error of a request that was not
-    processed."""
-    if not isinstance(message, dict):
+    processed. An answer that holds both a `result` and an `error` member
+    is neither, and says nothing."""
+    if not isinstance(message, dict) or ("result" in message and "error" in message):
         return False
     result = message.get("result")
     if isinstance(result, dict) and result.get("resultType") == _INPUT_REQUIRED:
