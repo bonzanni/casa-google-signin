@@ -378,9 +378,9 @@ def world(make_signin_world):
 - `world.leak_guard` knows every refresh token and access token
   `world.google` issued. `world.leak_guard.check(thing, ...)` fails when one
   of them is in a text, in an exception (what it says, its arguments, its
-  public attributes, its cause, its context unless suppressed, the members
-  of a group), in a container or in the `repr` of any other object. See
-  "The leak guard".
+  public attributes that are texts or containers, its cause, its context
+  unless suppressed, the members of a group), in a container or in the
+  `repr` of any other object. See "The leak guard".
 
 #### The leak guard
 
@@ -413,6 +413,9 @@ What the guard does not see:
   it. The test passes the text it read to `check`.
 - an exception the test caught (`pytest.raises`). The test passes it to
   `check`.
+- an attribute of an exception that is neither a text nor a container (the
+  request or the response an HTTP error carries). The test passes that
+  object to `check`, which reads it through its `repr`.
 - a logger that does not propagate to the root and has a handler of its own.
 - warnings.
 - anything when pytest runs with capture off (`-s`), as far as output goes.

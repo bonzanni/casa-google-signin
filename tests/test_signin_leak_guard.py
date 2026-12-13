@@ -149,6 +149,24 @@ def test_it_is_found_in_an_exceptions_public_attributes(guard):
     guard.check(Refused("x", detail="d", choices=["a"], _private=SECRET))
 
 
+def test_an_attribute_that_is_another_object_is_read_when_the_test_hands_it_over(guard):
+    """Of an exception's public attributes the texts and the containers are
+    read. Another object (the request an HTTP error carries) is not; handed
+    to `check` itself, it is read through its `repr`."""
+    class Request:
+        def __repr__(self):
+            return f"<Request Bearer {SECRET}>"
+
+    class Refused(Exception):
+        def __init__(self, text, request):
+            super().__init__(text)
+            self.request = request
+    refused = Refused("refused", Request())
+    guard.check(refused)
+    assert "repr" in found(guard, refused.request)
+    assert ".request" in found(guard, Refused("refused", [Request()]))
+
+
 def test_it_is_found_in_an_exceptions_notes(guard):
     error = ValueError("x")
     error.add_note(f"sent with {SECRET}")
