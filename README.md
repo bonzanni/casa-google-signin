@@ -154,8 +154,7 @@ after it the value is the caller's to look after. The caller's part:
   half a token is no longer replaced.
 - A command line that carries the token never reaches a text.
   `subprocess.CalledProcessError` and `subprocess.TimeoutExpired` print the
-  whole command: catch them and raise something that does not. Better, give
-  the process the token on its standard input or in a header file.
+  whole command: catch them and raise something that does not.
 - The token stays valid for up to an hour whatever happens to the sign-in
   meanwhile: an erase does not end a transfer that already has one. A plugin
   that wants no erase to run over a transfer holds a lock of its own around
