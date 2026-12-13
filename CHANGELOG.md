@@ -12,8 +12,9 @@ code (Google Calendar, Gmail):
   a 2xx that settles nothing raises `GoogleWriteUnconfirmed`, where 0.1.0
   raised `GoogleToolError` ("refused (HTTP 200)"): a `result` that is no
   object, a result with an unknown `resultType`, an internal or
-  server-defined JSON-RPC error, an answer that holds both a `result` and
-  an `error`. None of them says whether Google made the change. A 2xx that
+  server-defined JSON-RPC error, an answer that holds an `error` beside a
+  `result` that is not a completed one (a completed result is still the
+  outcome). None of them says whether Google made the change. A 2xx that
   says the request was not run stays a refusal: an input-required result,
   and the JSON-RPC errors parse error, invalid request, method not found,
   invalid params, header mismatch, missing required client capability and

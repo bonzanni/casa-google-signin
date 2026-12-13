@@ -180,8 +180,9 @@ A call is judged by the last answer Google gave to it. For a tool of
 `maybe_done_tools`, every 2xx answer that neither is a result nor says the
 request was not run is `GoogleWriteUnconfirmed`: an unreadable body, a
 `result` that is no object, an unknown `resultType`, an internal or
-server-defined JSON-RPC error, an answer that holds both a `result` and an
-`error`. The answers that say "not run" are an input-required result and
+server-defined JSON-RPC error, an answer that holds an `error` beside a
+`result` that is not a completed one (a completed result is the outcome,
+whatever stands beside it). The answers that say "not run" are an input-required result and
 the JSON-RPC errors for a request that never reached the tool (parse error,
 invalid request, method not found, invalid params, and the protocol's own
 pre-dispatch refusals).

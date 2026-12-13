@@ -36,8 +36,8 @@ From here the last `tools/call` exchange of the attempt decides alone:
    (an input-required result, or a JSON-RPC error whose code is one of
    `_NOT_RUN_CODES`): unconfirmed. An unreadable body, a `result` that is
    no object, an unknown `resultType`, an internal or server-defined error,
-   an answer that holds both a `result` and an `error`: none of them says
-   whether Google made the change.
+   an answer that holds an `error` beside a `result` that rule 1 did not
+   take: none of them says whether Google made the change.
 10. 2xx, unreadable, for any other tool: unavailable.
 11. Anything else: Google refused the call.
 
