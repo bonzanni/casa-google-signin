@@ -1164,6 +1164,7 @@ class Case:
     grants: tuple = (False,)                        # force_refresh of each grant call
     minted: int = 1                                 # access tokens the token endpoint issued
     sdk_raised: bool | None = None                  # whether the SDK raised in the last attempt
+    tool_ran: int | None = None                     # None: once for a result, else never
     received: object = None                         # counts the requests, when not the fake's
     after: object = None                            # run last, whatever happened
 
@@ -1353,6 +1354,16 @@ _OUTCOMES = [
      ("quota!", "quota!", "quota", "quota")),
     ("unread-prompt-answered-503", _unread(_google(None, _S503, confirm="once", calls=2)),
      ("unavailable-503+check!", "unconfirmed", "unavailable-503", "unavailable-503")),
+    ("unread-prompt-answered-403",
+     _unread(_google(None, dict(kind="status", status=403,
+                                body=_jsonrpc_error("The caller does not have permission")),
+                     confirm="once", calls=2)),
+     ("refused-403!", "refused-403!", "refused-403", "refused-403")),
+    # Google ran the tool and its answer came too late: for a writing tool
+    # the sentence says what to check, or (with the flag) unconfirmed.
+    ("unread-prompt-answered-no-answer",
+     _unread(_google(None, _LATE, confirm="once", calls=2, tool_ran=1)),
+     ("no-answer+check!", "unconfirmed", "no-answer", "no-answer")),
     # A completed call is the outcome, whatever the SDK did next.
     ("completed-then-sdk-raises", _then_tools_list_401, "result"),
 ]
@@ -1439,7 +1450,8 @@ def test_the_outcome_of_a_call(profile, google, endpoint, monkeypatch, hangs_up,
     assert tuple(case.grant.asked) == case.grants
     assert (case.received() if case.received else len(google.calls())) == case.calls
     assert len(endpoint.minted) == case.minted
-    assert case.ran == (1 if outcome == "result" else 0)
+    assert case.ran == ((1 if outcome == "result" else 0) if case.tool_ran is None
+                        else case.tool_ran)
     if case.minted == 2:        # the retry, and only the retry, carried the fresh token
         bearers = [c["auth"] for c in google.calls()]
         refused = bearers.index(f"Bearer {endpoint.minted[1]}")
