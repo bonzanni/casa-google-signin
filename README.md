@@ -191,7 +191,7 @@ call behaves as described above:
 
 | Option | Default | What it changes |
 |---|---|---|
-| `unanswered_write_is_unconfirmed` | `False` | With `True`, a tool of `maybe_done_tools` whose call got no answer at all, or a 5xx, raises `GoogleWriteUnconfirmed` instead of `GoogleUnavailable` with `check_suffix`. Not when the request never left this machine (no connection to Google could be made, directly or through a proxy): that stays `GoogleUnavailable`. |
+| `unanswered_write_is_unconfirmed` | `False` | With `True`, a tool of `maybe_done_tools` whose call got no answer at all, or a 5xx, raises `GoogleWriteUnconfirmed` instead of `GoogleUnavailable` with `check_suffix`. Not when the request never left this machine (no connection to Google could be made, directly or through a proxy), and not when the body of the 5xx says the request was not run (as above): those stay `GoogleUnavailable`. |
 | `confirm_modes` | `frozenset({"once", "always"})` | The `confirm` modes a call may use beside `"none"`. A call with a mode left out is a `ValueError` before the grant is asked for a token and before anything is sent. `frozenset()` is a plugin that never answers a confirmation. |
 
 ### What the library's texts promise

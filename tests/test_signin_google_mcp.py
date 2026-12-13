@@ -1383,7 +1383,13 @@ _OUTCOMES = [
     ("403", _google(dict(kind="status", status=403,
                           body=_jsonrpc_error("The caller does not have permission"))),
      "refused-403"),
-    ("503", _google(_S503),
+    ("503-no-body", _google(_S503),
+     ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
+    # A 5xx whose body says the request was not run is not "may have been
+    # done", with the flag either: nothing was run.
+    ("503-jsonrpc-invalid-params", _google(dict(_S503, body=_rpc_error(-32602))),
+     ("unavailable-503+check", "unavailable-503+check", "unavailable-503", "unavailable-503")),
+    ("503-jsonrpc-internal-error", _google(dict(_S503, body=_rpc_error(-32603))),
      ("unavailable-503+check", "unconfirmed!", "unavailable-503", "unavailable-503")),
     # Prompts.
     ("prompt-unanswered", _google(), "confirmation"),

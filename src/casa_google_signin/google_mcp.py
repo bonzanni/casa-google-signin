@@ -30,7 +30,8 @@ From here the last `tools/call` exchange of the attempt decides alone:
    or proxy error that carries the request, anywhere in what the SDK raised.
 6. 401: one forced refresh and one retry, judged by its own exchanges.
 7. 429, or a JSON-RPC error naming `RESOURCE_EXHAUSTED`: quota.
-8. 5xx: unavailable, as in 5; with the flag a writing tool is unconfirmed.
+8. 5xx: unavailable, as in 5; with the flag a writing tool is unconfirmed,
+   unless the answer says the request was not run (as in 9).
 9. 2xx for a writing tool, unless the answer says the request was not run
    (an input-required result, or a JSON-RPC error whose code is one of
    `_NOT_RUN_CODES`): unconfirmed. An unreadable body, a `result` that is
@@ -398,7 +399,7 @@ class GoogleMcp:
         if last.status == 429 or "RESOURCE_EXHAUSTED" in json.dumps(error or {}):
             raise GoogleQuotaExceeded(texts.mcp_quota)
         if last.status >= 500:
-            if unanswered:
+            if unanswered and not _says_not_run(last.message):
                 raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
             raise GoogleUnavailable(texts.mcp_unavailable.format(status=last.status) + check)
         if _ok(last) and writes and not _says_not_run(last.message):
