@@ -473,6 +473,29 @@ def test_a_refresh_google_cannot_be_reached_for_says_to_try_later(world):
     assert world.google.behind(signin.access_token(refresh=True).reveal()) == "rt-A"
 
 
+@pytest.mark.parametrize("answer", [
+    (429, {"error": "rate_limited"}), (503, {"error": "backend_error"}),
+    (400, {"note": "no error is named"}), (200, b"no object"),
+], ids=["429", "503", "400-naming-no-error", "200-unreadable"])
+def test_a_refresh_whose_answer_settles_nothing_says_to_try_later(world, refresh_answered,
+                                                                  answer):
+    """The token endpoint answered, and its answer says nothing about the
+    grant: it was busy or failing, or it named no error. That is "try
+    later", as when it gave no answer. Its 429 is not the quota of Google's
+    MCP server."""
+    world.active("rt-A")
+    signin = started(world)
+    signin.access_token()
+    refresh_answered(answer)
+    for take in (lambda: signin.access_token(refresh=True),
+                 lambda: signin.google_mcp()._token(True)):
+        with pytest.raises(ValueError) as refused:
+            take()
+        assert type(refused.value) is GoogleUnavailable
+        assert str(refused.value).startswith(T.mcp_refresh_later.split("{detail}")[0])
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__ is True
+
+
 @pytest.mark.parametrize("refresh", [False, True])
 def test_no_access_token_from_a_grant_that_lacks_a_configured_scope(world, refresh):
     """Refused before Google is asked for anything: Google would refuse the

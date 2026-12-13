@@ -184,7 +184,8 @@ class SignIn:
         with (NotConnected), then takes the token as a call to Google's MCP
         server does: refreshed when it has expired, and a grant that lacks
         a configured scope refused before Google is asked (GoogleSignInNeeded;
-        GoogleUnavailable when a refresh got no answer).
+        GoogleUnavailable when a refresh settled nothing: no answer, a busy
+        or failing token endpoint, an answer that names no error).
 
         `refresh=True` asks Google for a new one whatever the age of the
         one held: for one use, after Google answered 401 to the token.

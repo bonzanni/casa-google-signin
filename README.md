@@ -129,7 +129,7 @@ The call first runs the check every product tool starts with (`NotConnected`,
 with the same sentences as `require()`), then takes the token as a call to
 Google's MCP server does: refreshed when it has expired, and a grant that
 lacks a configured scope refused before Google is asked (`GoogleSignInNeeded`;
-`GoogleUnavailable` when a refresh got no answer).
+`GoogleUnavailable` when a refresh settled nothing, as in the table below).
 
 The object keeps the value out of a text made by accident. `str`, `repr` and
 `format` give `<Google access token>`; pickling and copying raise `TypeError`;
@@ -171,8 +171,8 @@ the package names:
 |---|---|
 | `ConfirmationRequired` | Google asked for a confirmation this call may not answer. `choices` lists what Google offered. |
 | `GoogleSignInNeeded` | The grant is dead, its OAuth client was refused, it lacks a configured scope, or Google refused the token twice. |
-| `GoogleQuotaExceeded` | Google answered 429, or an error naming `RESOURCE_EXHAUSTED`. |
-| `GoogleUnavailable` | Google did not answer, answered 5xx, gave a reading tool an answer nobody could read, or a refresh of the token got no answer. |
+| `GoogleQuotaExceeded` | Google's MCP server answered 429, or an error naming `RESOURCE_EXHAUSTED`. |
+| `GoogleUnavailable` | Google's MCP server did not answer, answered 5xx or gave a reading tool an answer nobody could read; or a refresh of the token settled nothing: the token endpoint gave no answer, was busy or failing (429, 5xx), or gave an answer that names no error. |
 | `GoogleWriteUnconfirmed` | A tool of `McpConfig.maybe_done_tools` got an answer that does not say whether the change was made. The text is `McpConfig.unconfirmed_text`. |
 | `GoogleToolError` | Google refused the call, or the tool answered with an error. |
 
