@@ -62,8 +62,8 @@ New, for a plugin that asks for it (Google Drive):
 - `McpConfig.unanswered_write_is_unconfirmed` (default `False`): with `True`,
   a writing tool whose call got no answer, or a 5xx, raises
   `GoogleWriteUnconfirmed` instead of `GoogleUnavailable`, unless the
-  request never left this machine (httpx2's connect error, connect timeout
-  or pool timeout for that request).
+  request never left this machine (httpx2's connect error, connect timeout,
+  pool timeout or proxy error for that request).
 - `McpConfig.confirm_modes` (default both modes): the `confirm` modes
   `GoogleMcp.call` accepts beside `"none"`. A mode left out is a
   `ValueError` raised before the grant is asked for a token and before

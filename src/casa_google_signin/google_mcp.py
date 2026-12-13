@@ -26,8 +26,8 @@ From here the last `tools/call` exchange of the attempt decides alone:
 5. No status (a timeout, a dropped connection): unavailable, for a writing
    tool with the sentence saying what to check. With the flag, a writing
    tool is unconfirmed instead, unless the failure of that very request says
-   it was never sent: an httpx2 connect error, connect timeout or pool
-   timeout that carries the request, anywhere in what the SDK raised.
+   it was never sent: an httpx2 connect error, connect timeout, pool timeout
+   or proxy error that carries the request, anywhere in what the SDK raised.
 6. 401: one forced refresh and one retry, judged by its own exchanges.
 7. 429, or a JSON-RPC error naming `RESOURCE_EXHAUSTED`: quota.
 8. 5xx: unavailable, as in 5; with the flag a writing tool is unconfirmed.
@@ -103,8 +103,11 @@ _NOT_RUN_CODES = frozenset({PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVA
 _INPUT_REQUIRED = InputRequiredResult.model_fields["result_type"].default
 
 # The httpx2 failures of a request that never left this machine: no
-# connection was made, or none could be had from the pool.
-_NEVER_SENT = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
+# connection was made, none could be had from the pool, or a proxy on the
+# way did not open one to Google (it refused the tunnel, or its handshake
+# failed).
+_NEVER_SENT = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout,
+               httpx2.ProxyError)
 
 
 def _usable_token(grant: Grant, config: PluginConfig, *, force_refresh: bool) -> str:

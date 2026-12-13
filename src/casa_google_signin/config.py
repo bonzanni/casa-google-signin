@@ -81,7 +81,8 @@ class McpConfig:
     # A call of such a tool that got no answer (no status at all, or a 5xx)
     # is reported with `unconfirmed_text` too, instead of as unavailable
     # with `check_suffix`. Not when the request never left: a connection
-    # that could not be made stays unavailable.
+    # to Google that could not be made, directly or through a proxy, stays
+    # unavailable.
     unanswered_write_is_unconfirmed: bool = False
     # The confirm modes `GoogleMcp.call` accepts beside "none", which is
     # always allowed: any of "once" and "always", or neither. A call with a

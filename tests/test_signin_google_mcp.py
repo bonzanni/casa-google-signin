@@ -18,6 +18,7 @@ The grant is a stand-in for the stored sign-in: GoogleMcp asks it for
 from a fake token endpoint whose tokens the fake server accepts.
 """
 import asyncio
+import contextlib
 import dataclasses
 import json
 import socket
@@ -1075,11 +1076,11 @@ def test_a_refresh_that_fails_for_now_is_unavailable(profile, texts, google, end
 # other cell is regression coverage: 0.1.0 answered the same. The mark is in
 # the test's id too ("new-in-0.2.0" or "as-0.1.0").
 
-@pytest.fixture
-def hangs_up():
-    """A server on this machine that reads each request whole and then
-    closes the connection without a word. Yields its URL and the list of
-    the request lines it read."""
+@contextlib.contextmanager
+def _listening(answer=b""):
+    """A server on this machine that reads each request whole, sends
+    `answer` (nothing, when empty) and closes the connection. Yields its
+    port and the list of the request lines it read."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(8)
@@ -1104,12 +1105,38 @@ def hangs_up():
                 while len(body) < length:
                     body += connection.recv(65536)
                 read.append(lines[0])
+                if answer:
+                    connection.sendall(answer)
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
-    yield f"http://127.0.0.1:{listener.getsockname()[1]}/mcp", read
-    done.set()
-    thread.join(5)
-    listener.close()
+    try:
+        yield listener.getsockname()[1], read
+    finally:
+        done.set()
+        thread.join(5)
+        listener.close()
+
+
+@pytest.fixture
+def hangs_up():
+    """A server on this machine that reads each request whole and then
+    closes the connection without a word. Yields its URL and the list of
+    the request lines it read."""
+    with _listening() as (port, read):
+        yield f"http://127.0.0.1:{port}/mcp", read
+
+
+@pytest.fixture
+def refusing_proxy():
+    """`refusing_proxy()`: a proxy on this machine that answers 403 to
+    whatever it is asked, a tunnel included. Returns its URL and the list
+    of the request lines it read."""
+    with contextlib.ExitStack() as stack:
+        def start():
+            port, read = stack.enter_context(
+                _listening(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+            return f"http://127.0.0.1:{port}", read
+        yield start
 
 
 @pytest.fixture
@@ -1155,6 +1182,7 @@ class Case:
     monkeypatch: object
     hangs_up: tuple
     own_server: object
+    refusing_proxy: object
     url: str
     arguments: dict
     confirm: str = "none"
@@ -1238,6 +1266,22 @@ def _closed(case):
     case.url, case.calls = _closed_port(), 0
 
 
+# A name no resolver answers for: what goes to it goes through the proxy.
+_BEHIND_A_PROXY = "google.invalid"
+
+
+def _proxy_refuses(case):
+    """Google is reached through a proxy, and the proxy refuses the tunnel:
+    the request itself never left this machine."""
+    proxy, asked = case.refusing_proxy()
+    for name in ("https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        case.monkeypatch.delenv(name, raising=False)
+    case.monkeypatch.setenv("HTTPS_PROXY", proxy)
+    case.url = f"https://{_BEHIND_A_PROXY}/mcp"
+    # What was received is the one tunnel the proxy was asked for.
+    case.received = lambda: asked.count(f"CONNECT {_BEHIND_A_PROXY}:443 HTTP/1.1")
+
+
 def _refresh_fails(code):
     def arrange(case):
         case.grant()                                # the token Google is about to refuse
@@ -1292,6 +1336,8 @@ _OUTCOMES = [
     ("reply-late", _google(_LATE),
      ("no-answer+check", "unconfirmed!", "no-answer", "no-answer")),
     ("closed-port", _closed, ("no-answer+check", "no-answer+check", "no-answer", "no-answer")),
+    ("proxy-refuses-the-tunnel", _proxy_refuses,
+     ("no-answer+check", "no-answer+check", "no-answer", "no-answer")),
     # A 2xx answer that is no result.
     ("2xx-unreadable", _google(_s200(b'{"jsonrpc": "2.0", "id": 1, "result": {')),
      ("unconfirmed", "unconfirmed", "unreadable", "unreadable")),
@@ -1418,7 +1464,7 @@ def _judge(case, config, outcome, error):
 
 @pytest.mark.parametrize("arrange, kind, flag, outcome", _outcome_cells())
 def test_the_outcome_of_a_call(profile, google, endpoint, monkeypatch, hangs_up, own_server,
-                               arrange, kind, flag, outcome):
+                               refusing_proxy, arrange, kind, flag, outcome):
     decisions = []
     decide = GoogleMcp._decide
 
@@ -1427,7 +1473,7 @@ def test_the_outcome_of_a_call(profile, google, endpoint, monkeypatch, hangs_up,
         return decide(self, tool, arguments, state, sdk_result, sdk_error)
     monkeypatch.setattr(GoogleMcp, "_decide", recording)
     case = Case(profile, kind, google, endpoint, Grant(endpoint, profile.config), monkeypatch,
-                hangs_up, own_server, url=google.url,
+                hangs_up, own_server, refusing_proxy, url=google.url,
                 arguments=dict(_SEND) if kind == "write" else dict(_READ_ARGS))
     arrange(case)
     config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
@@ -1517,13 +1563,15 @@ def _caused(error, cause):
 
 
 @pytest.mark.parametrize("kind", [httpx2.ConnectError, httpx2.ConnectTimeout,
-                                  httpx2.PoolTimeout])
+                                  httpx2.PoolTimeout, httpx2.ProxyError])
 @pytest.mark.parametrize("shape", ["itself", "a-group-member", "with-a-cause-below",
                                    "a-cause", "a-cause-inside-a-group-member"])
 def test_a_failure_to_connect_for_that_request_means_it_was_never_sent(kind, shape):
     """The httpx2 error that carries the request sits anywhere in what the
     SDK raised: alone, as a member of a group, above the transport's own
-    error, or below another error as its cause."""
+    error, or below another error as its cause. A proxy error is one of
+    them: httpx2 raises it while the way through the proxy is being opened,
+    before the request is written."""
     request = _request()
     failed = kind("no connection", request=request)
     error = {
