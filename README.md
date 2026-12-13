@@ -209,7 +209,10 @@ Two things hold for every error the library raises:
   plugin's `identity` into one of its own errors, that error has no
   `__cause__` and its context is suppressed, so a rendered traceback prints
   the library's error alone. What is worth keeping of the failure is in the
-  error's own text.
+  error's own text. Of a failure of the plugin's `identity` that is its type
+  and nothing else ("the identity check failed (RefreshError)"): the text
+  of what an identity call raised can be a client library's, with the token
+  endpoint's answer in it.
 
 Not promised:
 

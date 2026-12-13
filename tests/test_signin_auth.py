@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 import pytest
 from google.auth import _exponential_backoff
 from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import AuthorizedSession
 from google.auth.transport.requests import Request as AuthRequest
 from google.oauth2.credentials import Credentials
 
@@ -998,7 +999,7 @@ def test_an_error_of_the_plugins_identity_call_is_retryable(signin_world, raised
     auth = _with_identity(world, identity)
     with pytest.raises(RefreshRetryable) as caught:
         auth.refresh_and_verify("rt-1")
-    assert str(caught.value) == str(raised)
+    assert str(caught.value) == f"the identity check failed ({type(raised).__name__})"
     _travels_alone(caught.value)
 
 
@@ -1019,7 +1020,7 @@ def test_an_identity_failure_carries_nothing_of_what_the_plugin_raised(signin_wo
     auth = _with_identity(world, identity)
     with pytest.raises(RefreshRetryable) as caught:
         auth.refresh_and_verify("rt-1")
-    assert str(caught.value) == "profile answered 403"
+    assert str(caught.value) == "the identity check failed (ValueError)"
     assert made and made[0]
     world.leak_guard.check(caught.value)                 # it knows the token just made
     with pytest.raises(AssertionError):
@@ -1027,15 +1028,78 @@ def test_an_identity_failure_carries_nothing_of_what_the_plugin_raised(signin_wo
     _travels_alone(caught.value, made[0], "rt-1", world.SECRET)
 
 
-def test_an_identity_failure_that_says_nothing_is_named_by_its_type(signin_world):
+def test_an_identity_failure_is_named_by_its_type_whatever_it_says(signin_world):
+    """The text of what the identity call raised is the plugin's, or a
+    client library's: it is never quoted."""
     world = signin_world
     world.google.issue("rt-1", OP, client=CLIENT, scopes=SCOPES)
 
+    for raised in (TimeoutError(), TimeoutError("GET /profile timed out")):
+        def identity(credentials):
+            raise raised
+        with pytest.raises(RefreshRetryable) as caught:
+            _with_identity(world, identity).refresh_and_verify("rt-1")
+        assert str(caught.value) == "the identity check failed (TimeoutError)"
+        assert caught.value.args == ("the identity check failed (TimeoutError)",)
+
+
+_ROTATED = _body(access_token="at-second", refresh_token="rt-rotated", expires_in=3600,
+                token_type="Bearer")
+
+
+def _asking_through_google_auth(world, token_endpoint, serve):
+    """A session whose identity call goes through google-auth's own session,
+    against two servers on this machine: the product answers 401, so
+    google-auth refreshes by itself, and the token endpoint answers that
+    second refresh with tokens under a status google-auth refuses. Returns
+    the session, what the token endpoint was asked and what the product was
+    asked."""
+    refreshes = token_endpoint((200, _TOKENS), (201, _ROTATED))
+    profile, asked = serve((401, b"{}"))
+    for issued in ("at-1", "rt-new", "at-second", "rt-rotated"):
+        world.leak_guard.remember(issued)
+
     def identity(credentials):
-        raise TimeoutError()
+        response = AuthorizedSession(credentials).get(profile, timeout=5)
+        response.raise_for_status()
+        return response.json()["emailAddress"]
+    return _with_identity(world, identity), refreshes, asked
+
+
+def test_an_identity_call_google_auth_refreshed_for_leaves_no_token_in_the_error(
+        signin_world, token_endpoint, serve):
+    """google-auth's error for a token answer it refuses holds that answer,
+    tokens included, in its text and in its arguments. The identity call
+    raises it; what is raised here says the type and nothing else."""
+    world = signin_world
+    auth, refreshes, asked = _asking_through_google_auth(world, token_endpoint, serve)
     with pytest.raises(RefreshRetryable) as caught:
-        _with_identity(world, identity).refresh_and_verify("rt-1")
-    assert str(caught.value) == "TimeoutError"
+        auth.refresh_and_verify("rt-1")
+    assert len(refreshes) == 2 and len(asked) == 1          # google-auth refreshed by itself
+    error = caught.value
+    assert str(error) == "the identity check failed (RefreshError)"
+    assert error.args == ("the identity check failed (RefreshError)",)
+    rendered = "".join(traceback.format_exception(error))
+    for token in ("at-second", "rt-rotated"):
+        assert token not in str(error) and token not in repr(error.args)
+        assert token not in rendered
+    world.leak_guard.check(error)
+    _travels_alone(error, "at-second", "rt-rotated", "at-1", "rt-1", world.SECRET)
+
+
+def test_a_sign_in_whose_identity_call_failed_that_way_is_kept_for_later(
+        signin_world, token_endpoint, serve):
+    """What the sign-in flow reports does not quote the failure: the stage
+    is kept and the sentence says to try later."""
+    world = signin_world
+    world.stage("rt-1")
+    _asking_through_google_auth(world, token_endpoint, serve)
+    before = world.files()
+    out = world.collect()
+    assert out == {"status": "retry_later", "messages": [EXAMPLE_CONFIG.texts.stage_retry],
+                   "promoted": False}
+    assert world.files() == before and world.casa.acked == []
+    world.leak_guard.check(out)
 
 
 @pytest.mark.parametrize("kind", [RefreshTerminal, RefreshRetryable, RefreshConfigError, RefreshScopeError])

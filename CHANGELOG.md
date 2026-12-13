@@ -35,12 +35,16 @@ code (Google Calendar, Gmail):
   `RefreshTerminal`, `RefreshConfigError`, `RefreshScopeError`, the three
   `Exchange*` errors, `SignInUnreadable`, `GoogleSignInNeeded` or
   `GoogleUnavailable` finds `None`.
-- Three texts name what the cause used to hold. A usable answer of the token
-  endpoint that google-auth refused to take ends "could not be taken as a
-  refreshed grant (RefreshError)", naming the type of google-auth's error;
-  a failure of `PluginConfig.identity`, or of userinfo, that has no text is
-  named by its type instead of an empty text. Every other text of a refresh
-  or an exchange is as it was.
+- Three texts change with it. A usable answer of the token endpoint that
+  google-auth refused to take ends "could not be taken as a refreshed grant
+  (RefreshError)", naming the type of google-auth's error. A failure of
+  `PluginConfig.identity` that is not one of the library's refresh errors is
+  "the identity check failed (<type>)": the type of what the callback
+  raised and never its text, which 0.1.0 quoted. An identity call made
+  through google-auth can raise that library's refresh error, whose text
+  holds the token endpoint's answer, tokens included. A failure of userinfo
+  that has no text is named by its type instead of an empty text. Every
+  other text of a refresh or an exchange is as it was.
 - The MCP client's error texts never carry the bearer of the call. Where
   Google or the SDK quoted the access token the call was made with, the
   exact value is replaced by `<Google access token>`: in the text of a

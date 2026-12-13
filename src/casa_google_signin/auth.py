@@ -579,6 +579,8 @@ class GoogleAuth:
         it is. What the grant covers is judged from its recorded scopes.
         Anything the plugin's identity call raises that is not one of the
         refresh errors is retryable: the grant itself has just refreshed.
+        The error raised for it names the type of what the call raised and
+        nothing else.
         """
         credentials = self._refresh(refresh_token, ())
         try:
@@ -586,9 +588,12 @@ class GoogleAuth:
         except (RefreshTerminal, RefreshRetryable, RefreshConfigError):
             raise
         except Exception as exc:
-            # Its text, or its type when it says nothing; never the error
-            # itself, which a traceback would print with what is below it.
-            raise RefreshRetryable(str(exc) or type(exc).__name__) from None
+            # Its type, never its text and never the error itself: an
+            # identity call that goes through google-auth can raise that
+            # library's refresh error, whose text holds the token endpoint's
+            # answer, tokens included.
+            raise RefreshRetryable(
+                f"the identity check failed ({type(exc).__name__})") from None
         if not isinstance(account, str):
             raise RefreshRetryable("the identity check did not answer with an address")
         return records.normalise(account)
