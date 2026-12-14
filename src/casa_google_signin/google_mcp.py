@@ -19,14 +19,16 @@ and takes the answer there; the record keeps that answer as the call's (see
 `McpConfig.unanswered_write_is_unconfirmed`.
 
 1. A completed result in any `tools/call` answer is the outcome, whatever
-   the SDK raised afterwards. A completed result is an answer with HTTP
-   status 200 that holds a `result` and no `error`; that `result` is an
-   object with the `content` list every tool result carries (it may be
-   empty), an `isError` that is absent or a boolean, and a `resultType`
-   that is absent or `complete`. What a result must hold beyond that is the
-   plugin's to judge. A 202, any other 2xx, or a result beside an `error` is
-   no completed result. (Google's 401 carries a JSON-RPC `result` with
-   `isError: true`; it is a 401, not a tool error.)
+   the SDK raised afterwards, except as in 4. A completed result is an
+   answer with HTTP status 200 that holds a `result` and no `error`; that
+   `result` is an object with the `content` list every tool result carries
+   (it may be empty), an `isError` that is absent or a boolean, and a
+   `resultType` that is absent or `complete`. What a result must hold beyond
+   that is the plugin's to judge. A 202, any other 2xx, or a result beside
+   an `error` is no completed result. The status is that of the response
+   that carried the answer: the POST, or the GET that resumed its stream.
+   (Google's 401 carries a JSON-RPC `result` with `isError: true`; it is a
+   401, not a tool error.)
 2. A result only the SDK read: for a writing tool, unconfirmed, with the
    flag or without. For any other tool it is the outcome when no
    `tools/call` exchange was recorded, or the last one has status 200 and a
@@ -35,10 +37,11 @@ and takes the answer there; the record keeps that answer as the call's (see
 3. A prompt that went unanswered: ConfirmationRequired.
 4. A writing tool one of whose `tools/call` exchanges holds an
    input-required result that asks for nothing (see 10): unconfirmed, with
-   the flag or without. Google said the request may be under way, and what
-   came after (a 401, a 429, a quota error, a refusal of the state posted
-   back) cannot say it was not run. Nor is the call made again with a fresh
-   token after a 401.
+   the flag or without, unless a completed result that is no error result
+   (`isError` true) settles it. Google said the request may be under way,
+   and what came after (a 401, a 429, a quota error, an error result, a
+   refusal of the state posted back) cannot say it was not run. Nor is the
+   call made again with a fresh token after a 401.
 
 From here the last `tools/call` exchange of the attempt decides alone:
 
@@ -183,8 +186,8 @@ class _Exchange:
     """One POST as the hooks saw it. `status` stays None while no response
     came (timeout, dropped connection); `message` is the parsed JSON-RPC
     response, or None when the body could not be read as one. The answer
-    to a call can also come on a GET that resumes its stream; `message` is
-    then that answer, and `status` stays the POST's."""
+    to a call can also come on a GET that resumes its stream; `status` and
+    `message` are then that GET's."""
     request: Any
     method: str | None
     status: int | None = None
@@ -284,15 +287,18 @@ async def _read_resumed(exchange: _Exchange, response: httpx2.Response) -> None:
     stream's last event, when the POST's stream ends without an answer, and
     takes the first answer on it as the answer to the call. It reads only a
     2xx with an event stream; any other answer leaves the call unanswered,
-    and so it leaves the record."""
+    and so it leaves the record. The answer is kept with the status of the
+    GET that carried it: a completed result needs a 200 there."""
     media_type = response.headers.get("content-type", "").partition(";")[0]
     if not response.is_success or media_type.strip().lower() != "text/event-stream":
         return
     try:
         await response.aread()
-        exchange.message = _parse_body(response)
+        message = _parse_body(response)
     except Exception:
-        exchange.message = None
+        return
+    if message is not None:
+        exchange.status, exchange.message = response.status_code, message
 
 
 def _without(token: str, text: str) -> str:
@@ -514,7 +520,11 @@ class GoogleMcp:
         completed = [result for result in map(_completed, calls) if result is not None]
         token = state.token
         writes = tool in mcp.maybe_done_tools
-        if completed:
+        # Google said a write may be under way: only a completed result that
+        # is no error result settles it.
+        under_way = writes and any(_input_required(e.message) is not None
+                                   and not _says_not_run(e.message) for e in calls)
+        if completed and not (under_way and completed[-1].get("isError") is True):
             return self._outcome(completed[-1], token)
         if sdk_error is None and sdk_result is not None:
             # A result only the SDK read. Nothing on record confirms a write;
@@ -528,10 +538,8 @@ class GoogleMcp:
             raise ConfirmationRequired(
                 tool, arguments, [_without(token, choice) for choice in state.offered],
                 texts.confirmation)
-        if writes and any(_input_required(e.message) is not None
-                          and not _says_not_run(e.message) for e in calls):
-            # Google said the write may be under way, and no completed
-            # result settled it: whatever came after cannot undo that.
+        if under_way:
+            # Nothing settled it: whatever came after cannot undo that.
             raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
         # From here the last tools/call exchange decides alone. What the SDK
         # raised is quoted in two of the sentences below.

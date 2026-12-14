@@ -29,10 +29,14 @@ code (Google Calendar, Gmail):
   record. When the stream of a `tools/call` POST ends without an answer
   after an event with an id, the SDK resumes it with a GET that names that
   event and takes the answer there; the response record now reads it the
-  same way, as the POST's answer, when the GET is a 2xx event stream (the
-  only one the SDK reads). 0.2.0 kept only the POST: a write Google made
-  after its stream dropped was `GoogleWriteUnconfirmed`, and now its
-  completed result is the outcome. No other GET is read.
+  same way, when the GET is a 2xx event stream (the only one the SDK
+  reads), with the GET's status: a completed result needs a 200 there. A
+  write whose completed result came on such a GET is now settled by the
+  record, also when the SDK's listing of the tools or its validation of
+  the result fails afterwards. 0.2.0 kept only the POST and had such a
+  write's result only from the SDK, which a failure there took away. A GET that resumes the stream of
+  another request (the `tools/list` that validates a result) is not the
+  call's answer. No other GET is read.
 - The response record reads an event stream with the reader the SDK's
   transport runs on it, `httpx2.EventSource`: the body is decoded in the
   response's charset with replacement, split into events as httpx2 splits
@@ -82,13 +86,15 @@ code (Google Calendar, Gmail):
   rounds) raises `GoogleWriteUnconfirmed`, where 0.2.0 raised
   `GoogleToolError`; any other tool raises `GoogleUnavailable`. One that
   carries input requests nobody can answer is a refusal, as before.
-- Once Google answers a writing tool's call with such a result, and no
-  completed result follows, the call raises `GoogleWriteUnconfirmed`
-  whatever answers the state posted back. 0.2.0 judged the last answer
-  alone: a 429 or a quota error after it was `GoogleQuotaExceeded`, a
-  refusal of the state `GoogleToolError`, and a 401 made the whole call
-  again with a fresh token, which made the write a second time. An
-  unanswered prompt after it is still `ConfirmationRequired`.
+- Once Google answers a writing tool's call with such a result, only a
+  completed result that is no error result settles the call; anything
+  else that answers the state posted back raises `GoogleWriteUnconfirmed`.
+  0.2.0 judged the last answer alone: a 429, a quota error or an error
+  result naming `RESOURCE_EXHAUSTED` after it was `GoogleQuotaExceeded`, a
+  refusal of the state or another error result `GoogleToolError`, and a
+  401 made the whole call again with a fresh token, which made the write a
+  second time. An unanswered prompt after it is still
+  `ConfirmationRequired`.
 - A JSON-RPC error is a quota refusal only when no `result` stands beside
   it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
   and so is an error result whose text names it. 0.2.0 matched the word

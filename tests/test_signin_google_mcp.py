@@ -1870,21 +1870,25 @@ def test_a_stream_the_sdk_stops_reading_before_its_result_settles_nothing(
                for sdk_result, sdk_error in decisions)
 
 
-def _resumed(status, kind):
+_DROPPED = f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n".encode()
+
+
+def _resumed(status, kind, again_status=200):
     """A stream answered `status` that ends without an answer after an event
-    with an id. The SDK reconnects with a GET that names that id and reads
-    the completed result there; so does the record, as the POST's answer."""
+    with an id. The SDK reconnects with a GET that names that id, answered
+    `again_status`, and reads the completed result there; so does the
+    record, as the call's answer, with the GET's status."""
     def answer(request_id):
         return _sse([{"jsonrpc": "2.0", "id": 1, "result": _completed_for(kind)}], "\r\n")
     first = dict(kind="status", status=status, content_type=b"text/event-stream",
-                 body=f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n"
-                 .encode())
-    again = dict(kind="status", status=200, content_type=b"text/event-stream", body=answer)
+                 body=_DROPPED)
+    again = dict(kind="status", status=again_status, content_type=b"text/event-stream",
+                 body=answer)
     return first, again
 
 
-def _resume(google, status, kind):
-    first, again = _resumed(status, kind)
+def _resume(google, status, kind, again_status=200):
+    first, again = _resumed(status, kind, again_status)
     google.fault("tools/call", **first)
     google.fault(None, **again)
 
@@ -1954,11 +1958,22 @@ def test_a_resuming_get_the_sdk_does_not_read_is_not_read(profile, texts, google
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
-def test_a_201_answered_on_a_resumed_stream_settles_nothing(profile, texts, google, client,
-                                                            decisions, kind):
-    """The record reads the answer on the GET, but the POST's 201 carries
-    no completed result."""
+def test_a_200_resuming_a_201_stream_is_the_outcome(profile, google, client, kind):
+    """The answer is judged with the status of the GET that carried it."""
     _resume(google, 201, kind)
+    if kind == "read":
+        assert run(client.call(profile.listing, {})) == _LABELS_RESULT
+    else:
+        assert run(client.call(profile.write, dict(_SEND))) == _SENT_RESULT
+
+
+@pytest.mark.parametrize("again_status", [201, 202])
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_an_answer_on_a_resumed_stream_other_than_200_settles_nothing(
+        profile, texts, google, client, decisions, kind, again_status):
+    """The record reads the answer on the GET, which the SDK takes, but
+    only a 200 carries a completed result."""
+    _resume(google, 200, kind, again_status)
     if kind == "read":
         with pytest.raises(GoogleUnavailable) as info:
             run(client.call(profile.listing, {}))
@@ -2217,6 +2232,10 @@ _AFTER_THE_STATE = {
     "400": dict(status=400, body=_rpc_error(-32602)),
     "404": dict(status=404, body=b""),
     "401": dict(status=401, body=_expired),
+    "error-result-quota": dict(status=200, body=_result_exhausted),
+    "error-result-refusal": dict(status=200, body=_reply(result={
+        "content": [{"type": "text", "text": "requestState expired"}],
+        "isError": True, "resultType": "complete"})),
 }
 
 
@@ -2239,6 +2258,27 @@ def test_a_write_google_said_may_be_under_way_stays_unconfirmed(
     assert len(google.sent) == 1
     assert len(google.calls()) == 2 + int(prompted)
     assert len(endpoint.minted) == 1
+
+
+@pytest.mark.parametrize("answer", ["listing", "header-mismatch"])
+def test_a_resumed_listing_after_a_write_leaves_the_writes_answer(profile, google,
+                                                                  endpoint, answer):
+    """The tools/list that validates a completed write has its own stream,
+    which the SDK resumes too. Its answer is not the call's: the write is
+    done, once, whatever the listing says."""
+    client = _staging(profile, google, endpoint, "send")
+    google.fault("tools/list", "resumed" if answer == "listing" else "status",
+                 **({} if answer == "listing" else dict(
+                     status=200, content_type=b"text/event-stream", body=_DROPPED)))
+    if answer == "header-mismatch":
+        google.fault(None, "status", status=200, content_type=b"text/event-stream",
+                     body=_sse([{"jsonrpc": "2.0", "id": 1, "error": {
+                         "code": mcp_types.HEADER_MISMATCH, "message": "mismatch"}}],
+                         "\r\n"))
+    assert run(client.call("staged_send", dict(_SEND))) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 1
+    assert [r["http"] for r in google.requests if r["method"] is None] == ["GET"]
 
 
 def test_an_input_required_result_beside_a_header_mismatch_is_not_posted_again(
