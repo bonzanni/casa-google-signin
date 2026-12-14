@@ -1,5 +1,110 @@
 # Changelog
 
+## 0.3.0
+
+Nothing on disk changes, and no text changes.
+
+What changes for a plugin that takes this release without changing its own
+code (Google Calendar, Gmail):
+
+- A `tools/call` answer is a completed result only when it is an HTTP 200
+  that holds a `result` and no `error`, and that result has the `content`
+  list every tool result carries (it may be empty), an `isError` that is
+  absent or a boolean, and a `resultType` that is absent or `complete`.
+  What a result must hold beyond that is the plugin's to judge. 0.2.0 took
+  any 2xx `result` object for done: `result: {}`, a `content` that is no
+  list, a result beside an `error` (a `null` one included), a 202 or a 201
+  with a result. An `isError` that is no boolean (`"false"`) was an error
+  result, though the SDK reads it as success. Now a writing tool
+  (one of `McpConfig.maybe_done_tools`) raises `GoogleWriteUnconfirmed` for
+  each of them, and any other tool `GoogleUnavailable` (its answer could
+  not be read).
+- A result only the SDK read is no longer the outcome of a writing tool: it
+  raises `GoogleWriteUnconfirmed`, with `unanswered_write_is_unconfirmed` or
+  without, where 0.2.0 returned the result, or raised what its error result
+  said. Nothing on record confirms the write. For any other tool the SDK's
+  result is the outcome only when the client's response record could not
+  read a 200, as in 0.2.0; a 201 the SDK read is `GoogleUnavailable`.
+- The answer on a GET that resumes a call's stream is the call's answer on
+  record. When the stream of a `tools/call` POST ends without an answer
+  after an event with an id, the SDK resumes it with a GET that names that
+  event and takes the answer there; the response record now reads it the
+  same way, when the GET is a 2xx event stream (the only one the SDK
+  reads): a completed result needs a 200 on both the POST and the GET. A
+  write whose completed result came on such a GET is now settled by the
+  record, also when the SDK's listing of the tools or its validation of
+  the result fails afterwards. 0.2.0 kept only the POST and had such a
+  write's result only from the SDK, which a failure there took away. A GET that resumes the stream of
+  another request (the `tools/list` that validates a result) is not the
+  call's answer. No other GET is read.
+- The response record reads an event stream with the reader the SDK's
+  transport runs on it, `httpx2.EventSource`: the body is decoded in the
+  response's charset with replacement, split into events as httpx2 splits
+  it (the event the stream ends on included), and an event over the SDK's
+  size limit fails it. Then the SDK's rule picks the answer: an event whose
+  type is not `message`, or that carries no data, is passed over, and so is
+  a request or a notification; the first response or error is the answer
+  (the response hook reads the whole body before the SDK does, but nothing
+  after the first answer counts); an event the SDK cannot take as a JSON-RPC message (`data: alive` in an
+  event of type `message`) makes the answer unreadable, as it ends the
+  SDK's reading with a parse error. 0.2.0 read the data of every event as
+  JSON, so a heartbeat of another type before the result made the whole
+  answer unreadable; it decoded strictly as UTF-8, and it took the last
+  answer of the stream.
+- A reading tool whose 2xx answer is neither a completed result nor a
+  JSON-RPC error alone, and does not say the request was not run, raises
+  `GoogleUnavailable` ("could not be read"), where 0.2.0 raised
+  `GoogleToolError` ("refused … (HTTP 200)"): `result: 5`, `null`, an
+  unknown `resultType`.
+- Redirects are never followed. 0.2.0 let the SDK's transport post the call
+  again after a 307 or 308 to the endpoint's own origin, or to its https
+  upgrade on the same host and the default ports. The client's httpx2
+  `max_redirects` is now 0, which stops every such follow. A redirect is
+  then the last answer of its call, judged by the ordinary rules on its
+  status and body: quota, a request that says it was not run, a refusal
+  with its detail (for a body that says nothing, what the SDK said, which
+  names the location), and for a writing tool, otherwise,
+  `GoogleWriteUnconfirmed`. A 301, 302 or 303 with no body to a writing
+  tool was `GoogleToolError` and is now `GoogleWriteUnconfirmed`: a 303
+  says the POST was processed.
+- A call is posted again in one attempt only where Google asked for it.
+  The SDK posted a call again on its own after a header-mismatch error
+  (-32020), also one answered to the `tools/list` that validates a
+  completed result: a write already done was made a second time within one
+  `GoogleMcp.call`. The request hook now refuses, before it is sent, any
+  `tools/call` POST but the attempt's first, one that follows an
+  input-required result (the answer to a prompt, or the state Google asked
+  to have posted back), and one that carries an answer the elicitation
+  callback just gave. The attempt is judged by the answers before it, and
+  the refusal is quoted in no text. A header-mismatch error answered to the
+  call itself is now a refusal, where the SDK's second POST decided. The
+  401 retry is a new attempt, as before.
+- An input-required result that asks for nothing (it carries only the
+  state to post back, or no input requests) no longer says the request was
+  not run: Google may have made the change and be finishing it. A writing
+  tool whose last answer is such a result (the SDK gives up after ten
+  rounds) raises `GoogleWriteUnconfirmed`, where 0.2.0 raised
+  `GoogleToolError`; any other tool raises `GoogleUnavailable`. One that
+  carries input requests nobody can answer is a refusal, as before.
+- Once Google answers a writing tool's call with such a result, only a
+  completed result that is no error result settles the call; anything
+  else that answers the state posted back raises `GoogleWriteUnconfirmed`.
+  0.2.0 judged the last answer alone: a 429, a quota error or an error
+  result naming `RESOURCE_EXHAUSTED` after it was `GoogleQuotaExceeded`, a
+  refusal of the state or another error result `GoogleToolError`, and a
+  401 made the whole call again with a fresh token, which made the write a
+  second time. A prompt nobody can answer after it, which 0.2.0 reported
+  as `ConfirmationRequired` (a confirmation needed, nothing done), is
+  `GoogleWriteUnconfirmed` too.
+- A JSON-RPC error is a quota refusal only when no `result` stands beside
+  it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
+  and so is an error result whose text names it. 0.2.0 matched the word
+  anywhere in the error, so an internal error whose `data` echoed the
+  request (a subject line, say) after a write ran read as quota, and a
+  retry could repeat the write. Such an answer is now
+  `GoogleWriteUnconfirmed` for a writing tool and `GoogleToolError` with
+  the error's message for any other.
+
 ## 0.2.0
 
 Nothing on disk changes: a data directory written by 0.1.0 is read as it is,
