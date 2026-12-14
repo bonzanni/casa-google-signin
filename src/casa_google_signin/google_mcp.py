@@ -46,8 +46,10 @@ From here the last `tools/call` exchange of the attempt decides alone:
 8. 5xx: unavailable, as in 5; with the flag a writing tool is unconfirmed,
    unless the answer says the request was not run (as in 9).
 9. 2xx or 3xx for a writing tool, unless the answer says the request was not
-   run (an input-required result, or a JSON-RPC error alone whose code is
-   one of `_NOT_RUN_CODES`): unconfirmed. An unreadable body, a 2xx other
+   run (an input-required result that carries input requests, or a JSON-RPC
+   error alone whose code is one of `_NOT_RUN_CODES`): unconfirmed. An
+   input-required result that carries only the state to post back asks for
+   nothing; the request may be under way. An unreadable body, a 2xx other
    than 200, a redirect, a `result` that is no completed result, an unknown
    `resultType`, an internal or server-defined error, an answer that holds
    an `error` beside a `result`: none of them says whether Google made the
@@ -57,15 +59,17 @@ From here the last `tools/call` exchange of the attempt decides alone:
 11. Anything else: Google refused the call. A redirect answered to a tool
     that is not a writing one is among them.
 
-This client retries nothing but the 401, and no call is posted twice except
-to answer a prompt. The SDK would post a call again on its own: after a
+This client retries nothing but the 401, and posts a call again only where
+Google asked for it. The SDK would post a call again on its own: after a
 header-mismatch error, on the call or on the tools/list that validates its
 result (a write already done included), and to follow a redirect. So the
 request hook refuses a `tools/call` POST, before anything of it is sent,
-unless it is the attempt's first or the one that carries the answer the
-elicitation callback just gave. The refused POST is no exchange of the
-record: the attempt is judged by the exchanges before it, by the rules
-above.
+unless it is the attempt's first, or follows an input-required result alone
+(the SDK answers its input requests, or posts its state back after a short
+wait when it carries nothing else), or carries the answer the elicitation
+callback just gave. The refused POST is no exchange of the record: the
+attempt is judged by the exchanges before it, by the rules above, and the
+refusal is quoted in no text.
 
 Redirects are never followed. The SDK's transport follows a 307 or 308 that
 stays on the endpoint's origin, or that only upgrades it from http to https
@@ -301,16 +305,30 @@ def _quota(error: dict | None) -> bool:
     return isinstance(data, dict) and data.get("status") == "RESOURCE_EXHAUSTED"
 
 
+def _input_required(message: dict | None) -> dict | None:
+    """The input-required result of a tools/call answer that holds no
+    `error` beside it, else None."""
+    if not isinstance(message, dict) or "error" in message:
+        return None
+    result = message.get("result")
+    if isinstance(result, dict) and result.get("resultType") == _INPUT_REQUIRED:
+        return result
+    return None
+
+
 def _says_not_run(message: dict | None) -> bool:
     """Whether a tools/call answer says the request was not run: it asks for
-    input first, or it is a JSON-RPC error of a request that was not
-    processed. An answer that holds both a `result` and an `error` member
+    input before anything is run, or it is a JSON-RPC error of a request
+    that was not processed. An input-required result that carries only the
+    state to post back asks for nothing, and says nothing: the request may
+    be under way. An answer that holds both a `result` and an `error` member
     is neither, and says nothing."""
     if not isinstance(message, dict) or ("result" in message and "error" in message):
         return False
     result = message.get("result")
     if isinstance(result, dict) and result.get("resultType") == _INPUT_REQUIRED:
-        return True
+        requests = result.get("inputRequests")
+        return isinstance(requests, dict) and bool(requests)
     error = message.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     return type(code) is int and code in _NOT_RUN_CODES
@@ -395,8 +413,9 @@ class GoogleMcp:
                 return
             method = request.headers.get("mcp-method")
             if method == "tools/call":
-                if (any(e.method == "tools/call" for e in state.exchanges)
-                        and not state.answering):
+                calls = [e for e in state.exchanges if e.method == "tools/call"]
+                if (calls and not state.answering
+                        and _input_required(calls[-1].message) is None):
                     raise _PostedOnce(_POSTED_ONCE)
                 state.answering = False
             state.exchanges.append(_Exchange(request, method))
@@ -498,8 +517,12 @@ class GoogleMcp:
 
 
 def _describe(exc: BaseException | None) -> str:
+    """What the SDK raised, as a text. The request hook's own refusal of a
+    second post is the client's, not Google's or the SDK's: it is left out."""
     if exc is None:
         return "no answer"
+    if isinstance(exc, _PostedOnce):
+        return ""
     if isinstance(exc, BaseExceptionGroup):
-        return "; ".join(_describe(e) for e in exc.exceptions)
+        return "; ".join(filter(None, map(_describe, exc.exceptions)))
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__

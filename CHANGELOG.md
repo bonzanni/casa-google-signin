@@ -55,16 +55,25 @@ code (Google Calendar, Gmail):
   `GoogleWriteUnconfirmed`. A 301, 302 or 303 with no body to a writing
   tool was `GoogleToolError` and is now `GoogleWriteUnconfirmed`: a 303
   says the POST was processed.
-- No call is posted twice in one attempt, except to answer a prompt. The
-  SDK posted a call again on its own after a header-mismatch error
+- A call is posted again in one attempt only where Google asked for it.
+  The SDK posted a call again on its own after a header-mismatch error
   (-32020), also one answered to the `tools/list` that validates a
   completed result: a write already done was made a second time within one
   `GoogleMcp.call`. The request hook now refuses, before it is sent, any
-  `tools/call` POST but the attempt's first and the one that carries an
-  answer the elicitation callback just gave; the attempt is judged by the
-  answers before it. A header-mismatch error answered to the call itself is
-  now a refusal, where the SDK's second POST decided. The 401 retry is a
-  new attempt, as before.
+  `tools/call` POST but the attempt's first, one that follows an
+  input-required result (the answer to a prompt, or the state Google asked
+  to have posted back), and one that carries an answer the elicitation
+  callback just gave. The attempt is judged by the answers before it, and
+  the refusal is quoted in no text. A header-mismatch error answered to the
+  call itself is now a refusal, where the SDK's second POST decided. The
+  401 retry is a new attempt, as before.
+- An input-required result that asks for nothing (it carries only the
+  state to post back, or no input requests) no longer says the request was
+  not run: Google may have made the change and be finishing it. A writing
+  tool whose last answer is such a result (the SDK gives up after ten
+  rounds) raises `GoogleWriteUnconfirmed`, where 0.2.0 raised
+  `GoogleToolError`; any other tool raises `GoogleUnavailable`. One that
+  carries input requests nobody can answer is a refusal, as before.
 - A JSON-RPC error is a quota refusal only when no `result` stands beside
   it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
   and so is an error result whose text names it. 0.2.0 matched the word

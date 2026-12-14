@@ -150,6 +150,7 @@ class FakeGoogle:
         # captures, "complete" as at 2026-07-28), or none.
         self.auth_envelope = "complete"
         self.faults = []
+        self.stages = []            # what `staged_send` answers, call by call
 
     def fault(self, method, kind, skip=0, **spec):
         self.faults.append(_Fault(method, kind, skip, **spec))
@@ -253,6 +254,23 @@ def build_server(fake):
         server.tool(name=profile.write)(write)
         server.tool(name=profile.remove)(remove)
         server.tool(name=profile.read)(read)
+
+    @server.tool()
+    def staged_send(to: str, subject: str, body: str,
+                    ctx: Context) -> Sent | InputRequiredResult:
+        """Each call answers with the next of `fake.stages`: "prompt", "send"
+        (sends, then answers with the sent item), "send-then-state" (sends,
+        then answers with the state to post back alone), "state" (the state
+        alone) or "receipt" (the sent item, sending nothing). When they run
+        out, the state alone."""
+        step = fake.stages.pop(0) if fake.stages else "state"
+        if step == "prompt":
+            return _prompt("Send this?", ["ALLOW_ONCE", "DENY_ONCE"])
+        if step in ("send", "send-then-state"):
+            fake.sent.append({"to": to, "subject": subject, "choice": _choice(ctx)})
+        if step in ("state", "send-then-state"):
+            return InputRequiredResult(request_state=f"state-{len(fake.sent)}")
+        return Sent(id=f"msg-{len(fake.sent)}", threadId="thr-1")
 
     @server.tool(structured_output=False)
     def plain_text() -> str:
@@ -1397,7 +1415,13 @@ _OUTCOMES = [
     ("2xx-unknown-result-type", _google(_s200(_reply(result={"resultType": "mystery"}))),
      ("unconfirmed!", "unconfirmed!", "unreadable^", "unreadable^")),
     ("2xx-input-required-nobody-can-use",
-     _google(_s200(_reply(result={"resultType": "input_required"}))), "refused-200"),
+     _google(_s200(_reply(result={"resultType": "input_required",
+                                  "inputRequests": {"approval_choice": 5}}))), "refused-200"),
+    # An input-required result that asks for nothing does not say the
+    # request was not run.
+    ("2xx-input-required-asking-nothing",
+     _google(_s200(_reply(result={"resultType": "input_required"}))),
+     ("unconfirmed^", "unconfirmed^", "unreadable^", "unreadable^")),
     ("2xx-jsonrpc-invalid-params", _google(_s200(_rpc_error(-32602))), "refused-200"),
     ("2xx-jsonrpc-internal-error", _google(_s200(_rpc_error(-32603))),
      ("unconfirmed!", "unconfirmed!", "refused-200", "refused-200")),
@@ -1601,7 +1625,7 @@ def test_any_other_2xx_error_leaves_a_write_unconfirmed(profile, google, client,
     assert str(info.value) == profile.config.mcp.unconfirmed_text
 
 
-_INPUT_REQUIRED = {"resultType": "input_required"}
+_INPUT_REQUIRED = {"resultType": "input_required", "inputRequests": {"approval_choice": {}}}
 _NOT_PROCESSED = {"code": -32602, "message": "not this time"}
 
 
@@ -1620,6 +1644,16 @@ def test_an_answer_with_both_a_result_and_an_error_does_not_say_it_was_not_run(r
 def test_each_member_alone_says_the_request_was_not_run():
     assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": _INPUT_REQUIRED}) is True
     assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "error": _NOT_PROCESSED}) is True
+
+
+@pytest.mark.parametrize("result", [
+    {"resultType": "input_required", "requestState": "state-1"},
+    {"resultType": "input_required", "inputRequests": {}, "requestState": "state-1"},
+    {"resultType": "input_required"},
+], ids=["state-only", "no-input-requests", "neither"])
+def test_an_input_required_result_that_asks_for_nothing_does_not_say_it_was_not_run(result):
+    """It may come after the change was made, while Google finishes it."""
+    assert google_mcp._says_not_run({"jsonrpc": "2.0", "id": 1, "result": result}) is False
 
 
 def test_a_quota_error_on_a_2xx_is_still_the_quota_for_a_write(profile, texts, google, client):
@@ -2058,6 +2092,88 @@ def test_a_prompt_is_answered_with_a_second_post(profile, google, client):
     calls = google.calls()
     assert len(calls) == 2 and _answers(calls[0]) == {} and _answers(calls[1]) != {}
     assert len(google.sent) == 1
+
+
+# ── Google asks for its state back ─────────────────────────────────────────
+#
+# An input-required result that carries only `requestState`: the SDK waits a
+# moment and posts the call again with that state, without a prompt. Google
+# may have made the change already.
+
+def _staging(profile, google, endpoint, *stages):
+    google.stages = list(stages)
+    config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
+        profile.config.mcp, url=google.url,
+        maybe_done_tools=profile.config.mcp.maybe_done_tools | {"staged_send"}))
+    return GoogleMcp(Grant(endpoint, config), config, timeout=5.0)
+
+
+@pytest.mark.parametrize("then_mismatched", [False, True])
+@pytest.mark.parametrize("stages, confirm, calls", [
+    (("state", "send"), "none", 2),
+    (("prompt", "send-then-state", "receipt"), "once", 3),
+], ids=["state-then-done", "prompt-then-state-then-done"])
+def test_a_call_google_asks_to_post_again_with_its_state_is_done(
+        profile, google, endpoint, stages, confirm, calls, then_mismatched):
+    """And a header mismatch on the tools/list that validates the result
+    does not have it posted once more."""
+    client = _staging(profile, google, endpoint, *stages)
+    if then_mismatched:
+        _mismatched(google)
+    assert run(client.call("staged_send", dict(_SEND), confirm=confirm)) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == calls
+
+
+@pytest.mark.parametrize("stages, sent", [
+    (("prompt", "send-then-state"), 1),
+    ((), 0),
+], ids=["sent-then-state-only", "state-only"])
+def test_a_write_left_on_its_state_is_unconfirmed(profile, google, endpoint, stages, sent):
+    """Google keeps answering with the state alone, and the SDK gives up after
+    its ten rounds: nothing says the request was not run, so the write is
+    unconfirmed, never refused (a refusal would let a retry repeat it)."""
+    client = _staging(profile, google, endpoint, *stages)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call("staged_send", dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == sent
+    assert len(google.calls()) == 11        # the first post and ten more
+
+
+def test_an_input_required_result_beside_a_header_mismatch_is_not_posted_again(
+        profile, google, client):
+    """The SDK takes the answer for the header-mismatch error and would post
+    the call again; an input-required result beside an error is no request
+    to post again."""
+    google.fault("tools/call", "status", status=200, body=_reply(
+        result={"resultType": "input_required", "requestState": "state-1"},
+        error={"code": mcp_types.HEADER_MISMATCH, "message": "mismatch"}))
+    with pytest.raises(GoogleWriteUnconfirmed):
+        run(client.call(profile.write, dict(_SEND)))
+    assert len(google.calls()) == 1 and google.sent == []
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_the_clients_refusal_to_post_again_is_quoted_in_no_text(profile, texts, google,
+                                                                client, kind):
+    """A header mismatch with an empty message: the refusal's detail falls
+    back to what the SDK raised, which is the client's own refusal."""
+    google.fault("tools/call", "status", status=200, body=_reply(error={
+        "code": mcp_types.HEADER_MISMATCH, "message": ""}))
+    tool, arguments = ((profile.write, dict(_SEND)) if kind == "write"
+                       else (profile.listing, {}))
+    with pytest.raises(GoogleToolError) as info:
+        run(client.call(tool, arguments))
+    assert str(info.value) == texts.mcp_tool_refused.format(tool=tool, status=200, detail="")
+    assert len(google.calls()) == 1
+
+
+def test_what_the_sdk_raised_is_described_without_the_clients_refusal():
+    error = ExceptionGroup("task group", [
+        google_mcp._PostedOnce(google_mcp._POSTED_ONCE), RuntimeError("stream closed")])
+    assert google_mcp._describe(error) == "RuntimeError: stream closed"
+    assert google_mcp._describe(google_mcp._PostedOnce(google_mcp._POSTED_ONCE)) == ""
 
 
 # ── A completed result, and what is none ───────────────────────────────────
