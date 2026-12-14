@@ -19,7 +19,7 @@ and takes the answer there; the record keeps that answer as the call's (see
 `McpConfig.unanswered_write_is_unconfirmed`.
 
 1. A completed result in any `tools/call` answer is the outcome, whatever
-   the SDK raised afterwards, except as in 4. A completed result is an
+   the SDK raised afterwards, except as in 2. A completed result is an
    answer with HTTP status 200 that holds a `result` and no `error`; that
    `result` is an object with the `content` list every tool result carries
    (it may be empty), an `isError` that is absent or a boolean, and a
@@ -29,19 +29,21 @@ and takes the answer there; the record keeps that answer as the call's (see
    resumed the call's stream, both the POST and that GET must be a 200.
    (Google's 401 carries a JSON-RPC `result` with `isError: true`; it is a
    401, not a tool error.)
-2. A result only the SDK read: for a writing tool, unconfirmed, with the
+2. A writing tool one of whose `tools/call` exchanges holds an
+   input-required result that asks for nothing (see 10): unconfirmed, with
+   the flag or without, unless a completed result that is no error result
+   (`isError` true) settles it. Google said the request may be under way,
+   and nothing that came after can say it was not run: not a result only
+   the SDK read, not a prompt nobody answered, and none of the answers the
+   rules below judge (a 401, a 429, a quota error, an error result, a
+   refusal of the state posted back). Nor is the call made again with a
+   fresh token after a 401.
+3. A result only the SDK read: for a writing tool, unconfirmed, with the
    flag or without. For any other tool it is the outcome when no
    `tools/call` exchange was recorded, or the last one has status 200 and a
    message the record could not read; otherwise the rules below decide.
    (The SDK raises when a prompt goes unanswered, so it read no result then.)
-3. A prompt that went unanswered: ConfirmationRequired.
-4. A writing tool one of whose `tools/call` exchanges holds an
-   input-required result that asks for nothing (see 10): unconfirmed, with
-   the flag or without, unless a completed result that is no error result
-   (`isError` true) settles it. Google said the request may be under way,
-   and what came after (a 401, a 429, a quota error, an error result, a
-   refusal of the state posted back) cannot say it was not run. Nor is the
-   call made again with a fresh token after a 401.
+4. A prompt that went unanswered: ConfirmationRequired.
 
 From here the last `tools/call` exchange of the attempt decides alone:
 
@@ -530,6 +532,11 @@ class GoogleMcp:
                                    and not _says_not_run(e.message) for e in calls)
         if completed and not (under_way and completed[-1].get("isError") is True):
             return self._outcome(completed[-1], token)
+        if under_way:
+            # Nothing settled it: whatever came after (a result only the
+            # SDK read, a prompt nobody answered, any later answer) cannot
+            # undo that.
+            raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
         if sdk_error is None and sdk_result is not None:
             # A result only the SDK read. Nothing on record confirms a write;
             # for any other tool it is Google's answer to a 200 the record
@@ -542,9 +549,6 @@ class GoogleMcp:
             raise ConfirmationRequired(
                 tool, arguments, [_without(token, choice) for choice in state.offered],
                 texts.confirmation)
-        if under_way:
-            # Nothing settled it: whatever came after cannot undo that.
-            raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
         # From here the last tools/call exchange decides alone. What the SDK
         # raised is quoted in two of the sentences below.
         no_answer = texts.mcp_no_answer.format(detail=_without(token, _describe(sdk_error)))

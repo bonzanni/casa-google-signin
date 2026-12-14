@@ -55,7 +55,7 @@ code (Google Calendar, Gmail):
   JSON-RPC error alone, and does not say the request was not run, raises
   `GoogleUnavailable` ("could not be read"), where 0.2.0 raised
   `GoogleToolError` ("refused … (HTTP 200)"): `result: 5`, `null`, an
-  unknown `resultType`, a result beside an error.
+  unknown `resultType`.
 - Redirects are never followed. 0.2.0 let the SDK's transport post the call
   again after a 307 or 308 to the endpoint's own origin, or to its https
   upgrade on the same host and the default ports. The client's httpx2
@@ -93,8 +93,9 @@ code (Google Calendar, Gmail):
   result naming `RESOURCE_EXHAUSTED` after it was `GoogleQuotaExceeded`, a
   refusal of the state or another error result `GoogleToolError`, and a
   401 made the whole call again with a fresh token, which made the write a
-  second time. An unanswered prompt after it is still
-  `ConfirmationRequired`.
+  second time. A prompt nobody can answer after it, which 0.2.0 reported
+  as `ConfirmationRequired` (a confirmation needed, nothing done), is
+  `GoogleWriteUnconfirmed` too.
 - A JSON-RPC error is a quota refusal only when no `result` stands beside
   it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
   and so is an error result whose text names it. 0.2.0 matched the word

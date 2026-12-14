@@ -261,11 +261,14 @@ def build_server(fake):
         """Each call answers with the next of `fake.stages`: "prompt", "send"
         (sends, then answers with the sent item), "send-then-state" (sends,
         then answers with the state to post back alone), "state" (the state
-        alone) or "receipt" (the sent item, sending nothing). When they run
+        alone), "receipt" (the sent item, sending nothing) or
+        "prompt-always" (a prompt that offers no ALLOW_ONCE). When they run
         out, the state alone."""
         step = fake.stages.pop(0) if fake.stages else "state"
         if step == "prompt":
             return _prompt("Send this?", ["ALLOW_ONCE", "DENY_ONCE"])
+        if step == "prompt-always":
+            return _prompt("Send this?", ["ALLOW_TOOL_ALWAYS", "DENY_ONCE"])
         if step in ("send", "send-then-state"):
             fake.sent.append({"to": to, "subject": subject, "choice": _choice(ctx)})
         if step in ("state", "send-then-state"):
@@ -2165,10 +2168,15 @@ def test_a_prompt_is_answered_with_a_second_post(profile, google, client):
 # moment and posts the call again with that state, without a prompt. Google
 # may have made the change already.
 
+# Each plugin's own `unanswered_write_is_unconfirmed`, as it ships.
+_SHIPPED_FLAG = {"Gmail": True, "Google Calendar": False}
+
+
 def _staging(profile, google, endpoint, *stages):
     google.stages = list(stages)
     config = dataclasses.replace(profile.config, mcp=dataclasses.replace(
         profile.config.mcp, url=google.url,
+        unanswered_write_is_unconfirmed=_SHIPPED_FLAG[profile.config.product],
         maybe_done_tools=profile.config.mcp.maybe_done_tools | {"staged_send"}))
     return GoogleMcp(Grant(endpoint, config), config, timeout=5.0)
 
@@ -2262,6 +2270,24 @@ def test_a_write_google_said_may_be_under_way_stays_unconfirmed(
     assert len(google.sent) == 1
     assert len(google.calls()) == 2 + int(prompted)
     assert len(endpoint.minted) == 1
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["posted", "resumed"])
+def test_a_prompt_nobody_answers_after_a_write_under_way_is_unconfirmed(
+        profile, google, endpoint, resumed):
+    """The write was made on the answered prompt and Google answered with its
+    state; the state posted back is answered with a prompt this call cannot
+    answer. Saying a confirmation is needed would say nothing was done."""
+    client = _staging(profile, google, endpoint, "prompt", "send-then-state",
+                      "prompt-always")
+    if resumed:
+        google.fault("tools/call", "resumed", skip=1)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call("staged_send", dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 3
+    assert len([r for r in google.requests if r["method"] is None]) == int(resumed)
 
 
 @pytest.mark.parametrize("answer", ["listing", "header-mismatch"])
