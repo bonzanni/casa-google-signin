@@ -382,6 +382,12 @@ class Wire:
         elif fault.kind == "rewrite":
             out = json.dumps(fault.spec["fn"](json.loads(out))).encode()
         drop, added = {b"content-length"}, []
+        if fault.kind == "resumed":     # the answer comes on the GET that resumes the stream
+            self.fake.fault(None, "status", status=200, body=_sse([json.loads(out)], "\r\n"),
+                            content_type=b"text/event-stream")
+            out = f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n".encode()
+            drop.add(b"content-type")
+            added.append((b"content-type", b"text/event-stream"))
         if fault.kind == "sse":     # the same answer, framed as an event stream
             out = _sse([json.loads(out), *fault.spec.get("then", ())],
                        fault.spec.get("eol", "\r\n"))
@@ -1574,17 +1580,15 @@ def test_a_2xx_error_that_says_the_request_was_not_processed_is_a_refusal(
     """The JSON-RPC codes for a request that never reached the tool, and the
     protocol's own for one refused before dispatch, as the installed
     `mcp_types` names them: nothing was done, so a writing tool is refused,
-    not unconfirmed. (The SDK itself lists the tools again and sends the
-    call once more after a HEADER_MISMATCH: the second one is the answer.)"""
-    sends = 2 if name == "HEADER_MISMATCH" else 1
-    for _ in range(sends):
-        google.fault("tools/call", "status", status=200,
-                     body=_rpc_error(getattr(mcp_types, name)))
+    not unconfirmed. (After a HEADER_MISMATCH the SDK lists the tools again
+    and would send the call once more; the client does not let it.)"""
+    google.fault("tools/call", "status", status=200,
+                 body=_rpc_error(getattr(mcp_types, name)))
     with pytest.raises(GoogleToolError) as info:
         run(client.call(profile.write, dict(_SEND)))
     assert str(info.value) == texts.mcp_tool_refused.format(
         tool=profile.write, status=200, detail="not this time")
-    assert len(google.calls()) == sends and google.sent == []
+    assert len(google.calls()) == 1 and google.sent == []
 
 
 @pytest.mark.parametrize("code", [mcp_types.INTERNAL_ERROR, mcp_types.CONNECTION_CLOSED,
@@ -2017,6 +2021,43 @@ def test_the_record_takes_the_answer_the_sdk_takes(google, endpoint, monkeypatch
     assert len(record) == 1
     assert _what_the_record_took(record[0]) == _what_the_sdk_took(sdk_result, sdk_error)
     assert _what_the_record_took(record[0]) == expected
+
+
+# ── A call is posted once, and once more only to answer a prompt ─────────
+
+def _mismatched(google):
+    """The tools/list that validates the call's result is answered with a
+    header-mismatch error: the SDK lists the tools again and would send the
+    call once more."""
+    google.fault("tools/list", "status", status=400,
+                 body=_rpc_error(mcp_types.HEADER_MISMATCH))
+
+
+def test_a_write_done_is_not_sent_again_after_a_header_mismatch(profile, google, client):
+    _mismatched(google)
+    assert run(client.call(profile.write, dict(_SEND), confirm="once")) == _SENT_RESULT
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 2          # prompt round + answered round
+
+
+def test_a_write_answered_on_a_resumed_stream_is_not_sent_again(profile, google, client):
+    """The answer comes on the GET that resumes the stream, which the record
+    does not keep: the write is unconfirmed, and made once."""
+    google.fault("tools/call", "resumed", skip=1)
+    _mismatched(google)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call(profile.write, dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1
+    assert len(google.calls()) == 2
+    assert [r["http"] for r in google.requests if r["method"] is None] == ["GET"]
+
+
+def test_a_prompt_is_answered_with_a_second_post(profile, google, client):
+    assert run(client.call(profile.write, dict(_SEND), confirm="once")) == _SENT_RESULT
+    calls = google.calls()
+    assert len(calls) == 2 and _answers(calls[0]) == {} and _answers(calls[1]) != {}
+    assert len(google.sent) == 1
 
 
 # ── A completed result, and what is none ───────────────────────────────────

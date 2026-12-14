@@ -31,8 +31,9 @@ code (Google Calendar, Gmail):
   it (the event the stream ends on included), and an event over the SDK's
   size limit fails it. Then the SDK's rule picks the answer: an event whose
   type is not `message`, or that carries no data, is passed over, and so is
-  a request or a notification; the first response or error is the answer;
-  an event the SDK cannot take as a JSON-RPC message (`data: alive` in an
+  a request or a notification; the first response or error is the answer
+  (the response hook reads the whole body before the SDK does, but nothing
+  after the first answer counts); an event the SDK cannot take as a JSON-RPC message (`data: alive` in an
   event of type `message`) makes the answer unreadable, as it ends the
   SDK's reading with a parse error. 0.2.0 read the data of every event as
   JSON, so a heartbeat of another type before the result made the whole
@@ -46,14 +47,24 @@ code (Google Calendar, Gmail):
 - Redirects are never followed. 0.2.0 let the SDK's transport post the call
   again after a 307 or 308 to the endpoint's own origin, or to its https
   upgrade on the same host and the default ports. The client's httpx2
-  `max_redirects` is now 0, which stops every such follow, so a redirect is
-  the last answer of its call and is judged as any other: a writing tool
-  raises `GoogleWriteUnconfirmed`, unless the redirect's body is a JSON-RPC
-  error that says the request was not run (`GoogleToolError`) or that
-  carries Google's exact quota status (`GoogleQuotaExceeded`); any other
-  tool raises `GoogleToolError` with what the SDK said (it names the
-  location). A 301, 302 or 303 to a writing tool was `GoogleToolError` and
-  is now `GoogleWriteUnconfirmed`: a 303 says the POST was processed.
+  `max_redirects` is now 0, which stops every such follow. A redirect is
+  then the last answer of its call, judged by the ordinary rules on its
+  status and body: quota, a request that says it was not run, a refusal
+  with its detail (for a body that says nothing, what the SDK said, which
+  names the location), and for a writing tool, otherwise,
+  `GoogleWriteUnconfirmed`. A 301, 302 or 303 with no body to a writing
+  tool was `GoogleToolError` and is now `GoogleWriteUnconfirmed`: a 303
+  says the POST was processed.
+- No call is posted twice in one attempt, except to answer a prompt. The
+  SDK posted a call again on its own after a header-mismatch error
+  (-32020), also one answered to the `tools/list` that validates a
+  completed result: a write already done was made a second time within one
+  `GoogleMcp.call`. The request hook now refuses, before it is sent, any
+  `tools/call` POST but the attempt's first and the one that carries an
+  answer the elicitation callback just gave; the attempt is judged by the
+  answers before it. A header-mismatch error answered to the call itself is
+  now a refusal, where the SDK's second POST decided. The 401 retry is a
+  new attempt, as before.
 - A JSON-RPC error is a quota refusal only when no `result` stands beside
   it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
   and so is an error result whose text names it. 0.2.0 matched the word

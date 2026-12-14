@@ -57,16 +57,23 @@ From here the last `tools/call` exchange of the attempt decides alone:
 11. Anything else: Google refused the call. A redirect answered to a tool
     that is not a writing one is among them.
 
-This client retries nothing but the 401. The SDK itself posts a call once
-more after a header-mismatch error, which says the call was not run.
+This client retries nothing but the 401, and no call is posted twice except
+to answer a prompt. The SDK would post a call again on its own: after a
+header-mismatch error, on the call or on the tools/list that validates its
+result (a write already done included), and to follow a redirect. So the
+request hook refuses a `tools/call` POST, before anything of it is sent,
+unless it is the attempt's first or the one that carries the answer the
+elicitation callback just gave. The refused POST is no exchange of the
+record: the attempt is judged by the exchanges before it, by the rules
+above.
 
 Redirects are never followed. The SDK's transport follows a 307 or 308 that
 stays on the endpoint's origin, or that only upgrades it from http to https
 on the same host and the default ports, by posting the request again; it
 counts those against the httpx2 client's `max_redirects`. The client is made
 with `max_redirects=0`, which stops every one of them. So a redirect is the
-last answer of its call, judged by rule 9 or 11, and no request is posted
-twice because of one.
+last answer of its call, judged by the rules above; the request hook would
+refuse a second POST of it anyway.
 
 Confirmations: Google asks through the SDK's elicitation callback. The callback
 answers only what the call's `confirm` mode allows (`once` → ALLOW_ONCE,
@@ -174,6 +181,7 @@ class _CallState:
     confirm: str
     token: str = ""                     # the bearer this attempt is made with
     offered: list[str] | None = None    # set when a prompt went unanswered
+    answering: bool = False             # a prompt was answered; its POST comes next
     exchanges: list[_Exchange] = field(default_factory=list)
 
 
@@ -181,6 +189,14 @@ _CALL: contextvars.ContextVar[_CallState | None] = contextvars.ContextVar(
     "google_mcp_call", default=None)
 
 _UNAUTHORIZED = object()
+
+# What the request hook raises to keep a call from being posted a second
+# time; the attempt is judged by the exchanges before it.
+_POSTED_ONCE = "This call was posted once already."
+
+
+class _PostedOnce(Exception):
+    pass
 
 
 def _choice_field(params: Any) -> tuple[str | None, list[str]]:
@@ -203,6 +219,8 @@ async def _answer_prompt(context: Any, params: Any) -> ElicitResult | ErrorData:
     name, choices = _choice_field(params)
     wanted = _ANSWERS.get(state.confirm) if state is not None else None
     if name is not None and wanted in choices:
+        if state is not None:
+            state.answering = True
         return ElicitResult(action="accept", content={name: wanted})
     if state is not None:
         state.offered = choices
@@ -221,9 +239,10 @@ def _parse_body(response: httpx2.Response) -> dict | None:
     An event over the limit fails the reading, as it fails the SDK's. Then
     the SDK's rule for which event is the answer: an event whose type is not
     `message`, or that carries no data, is passed over, and so is a request
-    or a notification. The first response or error is the answer, and
-    nothing after it is read. An event the SDK cannot take as a JSON-RPC
-    message ends the SDK's reading with a parse error, so it makes the body
+    or a notification. The first response or error is the answer: the hook
+    has read the whole body before the SDK reads it, but nothing after the
+    first answer counts. An event the SDK cannot take as a JSON-RPC message
+    ends the SDK's reading with a parse error, so it makes the body
     unreadable here too."""
     if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
         for event in httpx2.EventSource(response, max_event_size=DEFAULT_MAX_SSE_EVENT_SIZE):
@@ -372,9 +391,15 @@ class GoogleMcp:
         state = _CallState(confirm=confirm, token=token)
 
         async def sent(request: httpx2.Request) -> None:
-            if request.method == "POST":
-                state.exchanges.append(
-                    _Exchange(request, request.headers.get("mcp-method")))
+            if request.method != "POST":
+                return
+            method = request.headers.get("mcp-method")
+            if method == "tools/call":
+                if (any(e.method == "tools/call" for e in state.exchanges)
+                        and not state.answering):
+                    raise _PostedOnce(_POSTED_ONCE)
+                state.answering = False
+            state.exchanges.append(_Exchange(request, method))
 
         async def answered(response: httpx2.Response) -> None:
             exchange = next((e for e in reversed(state.exchanges)
