@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.3.0
+
+Nothing on disk changes, and no text changes.
+
+What changes for a plugin that takes this release without changing its own
+code (Google Calendar, Gmail):
+
+- A `tools/call` answer is a completed result only when it is an HTTP 200
+  that holds a `result` and no `error`, and that result has the `content`
+  list every tool result carries (it may be empty) and a `resultType` that
+  is absent or `complete`. What a result must hold beyond that is the
+  plugin's to judge. 0.2.0 took any 2xx `result` object for done:
+  `result: {}`, a `content` that is no list, a result beside an `error`
+  (a `null` one included), a 202 or a 201 with a result. Now a writing tool
+  (one of `McpConfig.maybe_done_tools`) raises `GoogleWriteUnconfirmed` for
+  each of them, and any other tool `GoogleUnavailable` (its answer could
+  not be read).
+- A result only the SDK read is no longer the outcome of a writing tool: it
+  raises `GoogleWriteUnconfirmed`, with `unanswered_write_is_unconfirmed` or
+  without, where 0.2.0 returned the result, or raised what its error result
+  said. Nothing on record confirms the write. For any other tool the SDK's
+  result is the outcome only when the client's response record could not
+  read a 200, as in 0.2.0; a 201 the SDK read is `GoogleUnavailable`.
+- The response record reads an event stream the way the SDK's transport
+  reads it. An event whose type is not `message`, or that carries no data,
+  is passed over, and so is a request or a notification; the first response
+  or error is the answer; an event the SDK cannot take as a JSON-RPC message
+  (`data: alive` in an event of type `message`) makes the answer unreadable,
+  as it ends the SDK's reading with a parse error; an event the stream ends
+  inside is not read. 0.2.0 read the data of every event as JSON, so a
+  heartbeat of another type before the result made the whole answer
+  unreadable, and it took the last answer of the stream.
+- A reading tool whose 2xx answer is neither a completed result nor a
+  JSON-RPC error alone, and does not say the request was not run, raises
+  `GoogleUnavailable` ("could not be read"), where 0.2.0 raised
+  `GoogleToolError` ("refused … (HTTP 200)"): `result: 5`, `null`, an
+  unknown `resultType`, a result beside an error.
+- Redirects are never followed. 0.2.0 let the SDK's transport post the call
+  again after a 307 or 308 to the endpoint's own origin, or to its https
+  upgrade on the same host and the default ports. The client's httpx2
+  `max_redirects` is now 0, which stops every such follow, so a redirect is
+  the last answer of its call: a writing tool raises
+  `GoogleWriteUnconfirmed`, any other tool `GoogleToolError` with what the
+  SDK said (it names the location). A 301, 302 or 303 to a writing tool was
+  `GoogleToolError` and is now `GoogleWriteUnconfirmed`: a 303 says the POST
+  was processed.
+- A JSON-RPC error is a quota refusal only when no `result` stands beside
+  it and its `data.status` is exactly `RESOURCE_EXHAUSTED`; a 429 still is,
+  and so is an error result whose text names it. 0.2.0 matched the word
+  anywhere in the error, so an internal error whose `data` echoed the
+  request (a subject line, say) after a write ran read as quota, and a
+  retry could repeat the write. Such an answer is now
+  `GoogleWriteUnconfirmed` for a writing tool and `GoogleToolError` with
+  the error's message for any other.
+
 ## 0.2.0
 
 Nothing on disk changes: a data directory written by 0.1.0 is read as it is,
