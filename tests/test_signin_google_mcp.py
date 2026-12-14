@@ -572,7 +572,7 @@ def test_a_result_the_response_record_could_not_read_is_the_sdks(profile, google
         decisions.append((sdk_result, sdk_error))
         return decide(self, tool, arguments, state, sdk_result, sdk_error)
     monkeypatch.setattr(GoogleMcp, "_decide", recording)
-    monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+    monkeypatch.setattr(google_mcp, "_parse_body", lambda response: None)
     if kind == "read":
         result = run(client.call(profile.listing, {}))
         assert result == {"labels": [{"labelId": "Label_1", "name": "Projects"}]}
@@ -1353,9 +1353,9 @@ def _unread(arrange):
     def unread(case):
         parse, bodies = google_mcp._parse_body, []
 
-        def not_the_first(body, content_type):
-            bodies.append(body)
-            return None if len(bodies) == 1 else parse(body, content_type)
+        def not_the_first(response):
+            bodies.append(response)
+            return None if len(bodies) == 1 else parse(response)
         case.monkeypatch.setattr(google_mcp, "_parse_body", not_the_first)
         arrange(case)
     return unread
@@ -1695,31 +1695,30 @@ def test_a_cycle_of_causes_ends():
 _ANSWER = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "resultType": "complete"}}
 
 
+def _read(body, content_type="text/event-stream"):
+    """What the record reads in a response that holds `body`."""
+    return google_mcp._parse_body(httpx2.Response(
+        200, headers={"content-type": content_type}, content=body,
+        request=httpx2.Request("POST", "https://mcp.example.com/mcp")))
+
+
 @pytest.mark.parametrize("eol", ["\r\n", "\n", "\r"], ids=["crlf", "lf", "bare-cr"])
 def test_an_event_stream_is_read_with_each_line_end(eol):
     body = _sse([_NOTIFICATION, _ANSWER], eol)
-    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+    assert _read(body) == _ANSWER
 
 
 def test_an_event_stream_that_mixes_line_ends_is_read():
     body = (b"event: message\r\ndata: " + json.dumps(_NOTIFICATION).encode() + b"\r\n\r\n"
             b"event: message\rdata: " + json.dumps(_ANSWER).encode() + b"\r\r")
-    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+    assert _read(body) == _ANSWER
 
 
 
 def test_an_event_stream_is_read_up_to_its_first_answer():
     """As the SDK reads it: what follows the first response is not read."""
     second = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "later"}}
-    assert google_mcp._parse_body(_sse([_ANSWER, second], "\n"),
-                                  "text/event-stream") == _ANSWER
-
-
-def test_an_event_without_the_blank_line_after_it_is_not_read():
-    """An event is complete at the blank line after it; the SDK does not
-    take one the stream ends inside."""
-    body = b"event: message\ndata: " + json.dumps(_ANSWER).encode() + b"\n"
-    assert google_mcp._parse_body(body, "text/event-stream") is None
+    assert _read(_sse([_ANSWER, second], "\n")) == _ANSWER
 
 
 # What a stream may carry before its answer, and the SDK passes over.
@@ -1731,13 +1730,15 @@ _BEFORE_THE_ANSWER = {
         '{"code": -32603, "message": "not the answer"}}\r\n\r\n'),
     "an-event-without-data": "event: message\r\nid: 1\r\n\r\n",
     "a-notification": f"event: message\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n",
+    "a-request": ('event: message\r\ndata: {"jsonrpc": "2.0", "id": "srv-1", '
+                  '"method": "ping"}\r\n\r\n'),
 }
 
 
 @pytest.mark.parametrize("before", sorted(_BEFORE_THE_ANSWER))
 def test_what_the_sdk_passes_over_in_a_stream_the_record_passes_over(before):
     body = _BEFORE_THE_ANSWER[before].encode() + _sse([_ANSWER], "\r\n")
-    assert google_mcp._parse_body(body, "text/event-stream") == _ANSWER
+    assert _read(body) == _ANSWER
 
 
 @pytest.mark.parametrize("data", ["alive", '{"type": "ping"}', "5"])
@@ -1746,7 +1747,7 @@ def test_an_event_the_sdk_cannot_take_as_a_message_leaves_the_stream_unread(data
     reads nothing after it."""
     body = f"data: {data}\r\n\r\n".encode() + _sse([_ANSWER], "\r\n")
     with pytest.raises(ValueError):
-        google_mcp._parse_body(body, "text/event-stream")
+        _read(body)
 
 
 # ── What a call answers for a stream, as the SDK reads it ──────────────────
@@ -1831,23 +1832,31 @@ def test_a_stream_the_sdk_stops_reading_before_its_result_settles_nothing(
                for sdk_result, sdk_error in decisions)
 
 
-def _byte_streamed(status, kind):
-    """A stream answered `status` whose completed result holds, in one more
-    text block, a byte UTF-8 never uses. The SDK decodes a stream with
-    replacement and reads the result; the record cannot read the body."""
-    result = _completed_for(kind)
-    result = dict(result, content=[*result["content"], {"type": "text", "text": "~"}])
-    fault = _streamed(status, "", result)
-    body = fault["body"]
-    fault["body"] = lambda request_id: body(request_id).replace(b'"~"', b'"\xff"')
-    return fault
+def _resumed(status, kind):
+    """A stream answered `status` that ends without an answer after an event
+    with an id. The SDK reconnects with a GET that names that id and reads
+    the completed result there; the record keeps only the POST, which holds
+    none."""
+    def answer(request_id):
+        return _sse([{"jsonrpc": "2.0", "id": 1, "result": _completed_for(kind)}], "\r\n")
+    first = dict(kind="status", status=status, content_type=b"text/event-stream",
+                 body=f"retry: 0\r\nid: e1\r\ndata: {json.dumps(_NOTIFICATION)}\r\n\r\n"
+                 .encode())
+    again = dict(kind="status", status=200, content_type=b"text/event-stream", body=answer)
+    return first, again
+
+
+def _resume(google, status, kind):
+    first, again = _resumed(status, kind)
+    google.fault("tools/call", **first)
+    google.fault(None, **again)
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
 def test_a_200_only_the_sdk_could_read(profile, google, client, decisions, kind):
     """The SDK's result is the outcome of a tool that changes nothing; a
     write is unconfirmed."""
-    google.fault("tools/call", **_byte_streamed(200, kind))
+    _resume(google, 200, kind)
     if kind == "read":
         assert run(client.call(profile.listing, {})) == _LABELS_RESULT
     else:
@@ -1856,12 +1865,14 @@ def test_a_200_only_the_sdk_could_read(profile, google, client, decisions, kind)
         assert str(info.value) == profile.config.mcp.unconfirmed_text
     sdk_result, sdk_error = decisions[-1]
     assert sdk_result is not None and sdk_error is None
+    assert [r["http"] for r in google.requests if r["method"] != "tools/list"] == [
+        "POST", "GET"]
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
 def test_a_201_only_the_sdk_could_read_settles_nothing(profile, texts, google, client,
                                                        decisions, kind):
-    google.fault("tools/call", **_byte_streamed(201, kind))
+    _resume(google, 201, kind)
     if kind == "read":
         with pytest.raises(GoogleUnavailable) as info:
             run(client.call(profile.listing, {}))
@@ -1871,6 +1882,141 @@ def test_a_201_only_the_sdk_could_read_settles_nothing(profile, texts, google, c
             run(client.call(profile.write, dict(_SEND)))
     sdk_result, sdk_error = decisions[-1]
     assert sdk_result is not None and sdk_error is None
+
+
+# ── The record and the SDK take the same answer from a stream ──────────────
+#
+# Each body is answered to a call of the listing tool and read twice: by the
+# SDK's own transport (what the call's SDK result or error says) and by the
+# response record. Both must take the same answer, or both none. Answers are
+# told apart by the name of their one label.
+
+_ERROR_ANSWER = "the answer is an error"
+
+
+def _named(name):
+    def answer(request_id):
+        structured = {"labels": [{"labelId": "Label_1", "name": name}]}
+        return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": json.dumps(structured)}],
+            "structuredContent": structured, "resultType": "complete"}}, ensure_ascii=False)
+    return answer
+
+
+def _error_answer(request_id):
+    return json.dumps({"jsonrpc": "2.0", "id": request_id,
+                       "error": {"code": -32001, "message": _ERROR_ANSWER}})
+
+
+_FIRST, _SECOND = _named("first"), _named("second")
+_PING_REQUEST = '{"jsonrpc": "2.0", "id": "srv-1", "method": "ping"}'
+
+
+def _stream(*parts):
+    """A body: each part is bytes, a str, or a function of the request id
+    that gives an answer's JSON."""
+    def body(request_id):
+        out = b""
+        for part in parts:
+            part = part(request_id) if callable(part) else part
+            out += part if isinstance(part, bytes) else part.encode("utf-8")
+        return out
+    return body
+
+
+def _ev(answer, eol="\r\n"):
+    """`answer` as one message event, lines ended by `eol`."""
+    return lambda request_id: f"event: message{eol}data: {answer(request_id)}{eol}{eol}"
+
+
+def _split_lines(request_id):
+    """One event whose data spans three lines, split between the members of
+    the answer."""
+    text = _FIRST(request_id)
+    at_id, at_result = text.index(', "id"'), text.index(', "result"')
+    return ("data: " + text[:at_id + 1] + "\r\ndata: " + text[at_id + 2:at_result + 1]
+            + "\r\ndata: " + text[at_result + 2:] + "\r\n\r\n")
+
+
+def _with_a_bad_byte(body):
+    """`body` with each `~` replaced by a byte UTF-8 never uses."""
+    return lambda request_id: body(request_id).replace(b"~", b"\xff")
+
+
+# (body, content type, the answer both must take: a label's name, the
+# error, or None for none)
+_STREAMS = {
+    "one-answer": (_stream(_ev(_FIRST)), None, "first"),
+    "crlf-with-blank-line": (_stream("data: ", _FIRST, "\r\n\r\n"), None, "first"),
+    "crlf-without-blank-line": (_stream("data: ", _FIRST, "\r\n"), None, None),
+    "lf-with-blank-line": (_stream("data: ", _FIRST, "\n\n"), None, "first"),
+    "lf-without-blank-line": (_stream("data: ", _FIRST, "\n"), None, None),
+    "bare-cr-with-blank-line": (_stream("data: ", _FIRST, "\r\r"), None, "first"),
+    "bare-cr-without-blank-line": (_stream("data: ", _FIRST, "\r"), None, "first"),
+    "no-line-end": (_stream("data: ", _FIRST), None, None),
+    "a-ping-event-first": (_stream("event: ping\r\ndata: alive\r\n\r\n", _ev(_FIRST)),
+                           None, "first"),
+    "a-message-event-that-is-no-message-first": (
+        _stream("data: alive\r\n\r\n", _ev(_FIRST)), None, None),
+    "a-request-first": (_stream(f"data: {_PING_REQUEST}\r\n\r\n", _ev(_FIRST)),
+                        None, "first"),
+    "a-notification-first": (
+        _stream(f"data: {json.dumps(_NOTIFICATION)}\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "a-comment-first": (_stream(": keep-alive\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "an-undecodable-byte-in-the-answer": (
+        _with_a_bad_byte(_stream(_ev(_named("caf~")))), None, "caf\ufffd"),
+    "an-undecodable-byte-after-the-answer": (
+        _stream(_ev(_FIRST), b": \xff\r\n\r\n"), None, "first"),
+    "an-undecodable-byte-before-the-answer": (
+        _stream(b": \xff\r\n\r\n", _ev(_FIRST)), None, "first"),
+    "a-byte-order-mark": (_stream(b"\xef\xbb\xbf", _ev(_FIRST)), None, "first"),
+    "data-over-three-lines": (_stream(_split_lines), None, "first"),
+    "two-answers": (_stream(_ev(_FIRST), _ev(_SECOND)), None, "first"),
+    "an-error-then-an-answer": (_stream(_ev(_error_answer), _ev(_FIRST)), None,
+                                _ERROR_ANSWER),
+    "latin-1-by-its-charset": (
+        _stream(lambda request_id: _ev(_named("caf\xe9"))(request_id).encode("latin-1")),
+        b"text/event-stream; charset=iso-8859-1", "caf\xe9"),
+    "an-event-over-the-sdks-size": (_stream(_ev(_named("x" * (1024 * 1024)))), None, None),
+    "only-a-notification": (_stream(f"data: {json.dumps(_NOTIFICATION)}\r\n\r\n"), None,
+                            None),
+    "empty": (_stream(), None, None),
+}
+
+
+def _what_the_record_took(message):
+    if message is None:
+        return None
+    if "error" in message:
+        return message["error"].get("message")
+    return message["result"]["structuredContent"]["labels"][0]["name"]
+
+
+def _what_the_sdk_took(sdk_result, sdk_error):
+    if sdk_result is not None:
+        return sdk_result.model_dump(by_alias=True)["structuredContent"]["labels"][0]["name"]
+    return _ERROR_ANSWER if _ERROR_ANSWER in google_mcp._describe(sdk_error) else None
+
+
+@pytest.mark.parametrize("name", sorted(_STREAMS))
+def test_the_record_takes_the_answer_the_sdk_takes(google, endpoint, monkeypatch, name):
+    body, content_type, expected = _STREAMS[name]
+    read = []
+    decide = GoogleMcp._decide
+
+    def recording(self, tool, arguments, state, sdk_result, sdk_error):
+        record = [e.message for e in state.exchanges if e.method == "tools/call"]
+        read.append((record, sdk_result, sdk_error))
+        return decide(self, tool, arguments, state, sdk_result, sdk_error)
+    monkeypatch.setattr(GoogleMcp, "_decide", recording)
+    google.fault("tools/call", "status", status=200, body=body,
+                 content_type=content_type or b"text/event-stream")
+    with contextlib.suppress(ValueError):
+        run(_client(GMAIL_LIKE, endpoint, google.url).call(GMAIL_LIKE.listing, {}))
+    (record, sdk_result, sdk_error), = read
+    assert len(record) == 1
+    assert _what_the_record_took(record[0]) == _what_the_sdk_took(sdk_result, sdk_error)
+    assert _what_the_record_took(record[0]) == expected
 
 
 # ── A completed result, and what is none ───────────────────────────────────
@@ -1904,6 +2050,9 @@ _NOT_A_COMPLETED_RESULT = {
     "completed-on-a-201": (
         lambda result: dict(kind="status", status=201, body=_reply(result=result)), True),
     "completed-on-a-201-in-a-stream": (lambda result: _streamed(201, "", result), True),
+    "is-error-a-string": (lambda result: _s200(_reply(result=dict(result, isError="false"))),
+                          True),
+    "is-error-a-number": (lambda result: _s200(_reply(result=dict(result, isError=0))), True),
 }
 
 
@@ -1924,6 +2073,23 @@ def test_a_tools_call_answer_that_is_not_a_completed_result_settles_nothing(
         run(client.call(profile.listing, {}))
     assert str(info.value) == texts.mcp_unreadable
     assert [sdk_result is not None for sdk_result, _ in decisions] == [the_sdk_reads] * 2
+
+
+def test_a_sent_write_whose_is_error_is_no_boolean_is_unconfirmed(profile, texts, google,
+                                                                   client, decisions):
+    """The SDK takes `"isError": "false"` for false and reads success; Google
+    made the write. Nothing on record says which, so the write is
+    unconfirmed: never a refusal a retry would repeat."""
+    def is_error_a_string(message):
+        message["result"]["isError"] = "false"
+        return message
+    google.fault("tools/call", "rewrite", skip=1, fn=is_error_a_string)
+    with pytest.raises(GoogleWriteUnconfirmed) as info:
+        run(client.call(profile.write, dict(_SEND), confirm="once"))
+    assert str(info.value) == profile.config.mcp.unconfirmed_text
+    assert len(google.sent) == 1 and len(google.calls()) == 2
+    sdk_result, sdk_error = decisions[-1]
+    assert sdk_result is not None and sdk_result.is_error is False
 
 
 def test_an_empty_completed_result_is_the_outcome(profile, google, client):
@@ -2070,7 +2236,7 @@ def _error_result(text):
 def test_an_error_result_quoting_the_bearer_is_reported_without_it(profile, google, leak_guard,
                                                                    monkeypatch, read_by):
     if read_by == "the-sdk":
-        monkeypatch.setattr(google_mcp, "_parse_body", lambda body, content_type: None)
+        monkeypatch.setattr(google_mcp, "_parse_body", lambda response: None)
     google.fault("tools/call", "status", status=200,
                  body=_error_result(f"Token {BEARER} may not do this ({BEARER})"))
     with pytest.raises(GoogleToolError) as info:

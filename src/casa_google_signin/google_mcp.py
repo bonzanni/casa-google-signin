@@ -19,10 +19,11 @@ SDK's transport does (see `_parse_body`). "A writing tool" below is one in
    the SDK raised afterwards. A completed result is an answer with HTTP
    status 200 that holds a `result` and no `error`; that `result` is an
    object with the `content` list every tool result carries (it may be
-   empty) and a `resultType` that is absent or `complete`. What a result
-   must hold beyond that is the plugin's to judge. A 202, any other 2xx, or
-   a result beside an `error` is no completed result. (Google's 401 carries
-   a JSON-RPC `result` with `isError: true`; it is a 401, not a tool error.)
+   empty), an `isError` that is absent or a boolean, and a `resultType`
+   that is absent or `complete`. What a result must hold beyond that is the
+   plugin's to judge. A 202, any other 2xx, or a result beside an `error` is
+   no completed result. (Google's 401 carries a JSON-RPC `result` with
+   `isError: true`; it is a 401, not a tool error.)
 2. A result only the SDK read: for a writing tool, unconfirmed, with the
    flag or without. For any other tool it is the outcome when no
    `tools/call` exchange was recorded, or the last one has status 200 and a
@@ -56,7 +57,8 @@ From here the last `tools/call` exchange of the attempt decides alone:
 11. Anything else: Google refused the call. A redirect answered to a tool
     that is not a writing one is among them.
 
-Nothing but the 401 is ever retried.
+This client retries nothing but the 401. The SDK itself posts a call once
+more after a header-mismatch error, which says the call was not run.
 
 Redirects are never followed. The SDK's transport follows a 307 or 308 that
 stays on the endpoint's origin, or that only upgrades it from http to https
@@ -90,7 +92,7 @@ from typing import Any, Callable, Literal
 
 import httpx2
 from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import DEFAULT_MAX_SSE_EVENT_SIZE, streamable_http_client
 from mcp_types import (HEADER_MISMATCH, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
                        MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR,
                        UNSUPPORTED_PROTOCOL_VERSION, ElicitResult, ErrorData,
@@ -208,39 +210,30 @@ async def _answer_prompt(context: Any, params: Any) -> ElicitResult | ErrorData:
     return ErrorData(code=INVALID_REQUEST, message=_NOT_ANSWERED)
 
 
-def _parse_body(body: bytes, content_type: str) -> dict | None:
-    """The JSON-RPC response in a JSON or SSE body, or None; a body that
-    cannot be read raises.
+def _parse_body(response: httpx2.Response) -> dict | None:
+    """The JSON-RPC response in a read JSON or SSE body, or None; a body
+    that cannot be read raises.
 
-    An event stream is read the way the SDK's transport reads it. Its lines
-    end with CRLF, LF or a bare CR; a line that starts with a colon is a
-    comment (it names no field); an event is complete at the blank line
-    after it. An event whose type is not `message`, or that carries no data,
-    is passed over, and so is a request or a notification. The first
-    response or error is the answer, and nothing after it is read. An event
-    the SDK cannot take as a JSON-RPC message ends the SDK's reading with a
-    parse error, so it makes the body unreadable here too."""
-    if content_type.startswith("text/event-stream"):
-        text = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        kind, data = "", []
-        # The last piece is not a line: it has no line end after it.
-        for line in text.split("\n")[:-1]:
-            if line:
-                name, _, value = line.partition(":")
-                value = value[1:] if value.startswith(" ") else value
-                if name == "event":
-                    kind = value
-                elif name == "data":
-                    data.append(value)
+    An event stream is read with the reader the SDK's transport runs on it,
+    `httpx2.EventSource` with the SDK's limit on the size of one event: it
+    decodes the body in the response's charset, replacing what does not
+    decode, and splits it into events, the one the stream ends on included.
+    An event over the limit fails the reading, as it fails the SDK's. Then
+    the SDK's rule for which event is the answer: an event whose type is not
+    `message`, or that carries no data, is passed over, and so is a request
+    or a notification. The first response or error is the answer, and
+    nothing after it is read. An event the SDK cannot take as a JSON-RPC
+    message ends the SDK's reading with a parse error, so it makes the body
+    unreadable here too."""
+    if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+        for event in httpx2.EventSource(response, max_event_size=DEFAULT_MAX_SSE_EVENT_SIZE):
+            if event.event != "message" or not event.data:
                 continue
-            payload = "\n".join(data)
-            if (kind or "message") == "message" and payload:
-                message = jsonrpc_message_adapter.validate_json(payload, by_name=False)
-                if isinstance(message, JSONRPCResponse | JSONRPCError):
-                    return json.loads(payload)
-            kind, data = "", []
+            message = jsonrpc_message_adapter.validate_json(event.data, by_name=False)
+            if isinstance(message, JSONRPCResponse | JSONRPCError):
+                return json.loads(event.data)
         return None
-    message = json.loads(body)
+    message = json.loads(response.content)
     if isinstance(message, dict) and ("result" in message or "error" in message):
         return message
     return None
@@ -261,13 +254,15 @@ def _ok(exchange: _Exchange) -> bool:
 def _completed(exchange: _Exchange) -> dict | None:
     """The completed result of a tools/call answered 200, else None: a
     `result` with no `error` beside it, that holds the `content` list every
-    tool result carries and is complete."""
+    tool result carries, an `isError` that is absent or a boolean, and is
+    complete."""
     if exchange.method != "tools/call" or exchange.status != 200:
         return None
     message = exchange.message or {}
     result = message.get("result")
     if ("error" not in message and isinstance(result, dict)
             and isinstance(result.get("content"), list)
+            and type(result.get("isError", False)) is bool
             and result.get("resultType", "complete") == "complete"):
         return result
     return None
@@ -388,9 +383,8 @@ class GoogleMcp:
                 return
             exchange.status = response.status_code
             try:
-                body = await response.aread()
-                exchange.message = _parse_body(
-                    body, response.headers.get("content-type", "").lower())
+                await response.aread()
+                exchange.message = _parse_body(response)
             except Exception:
                 exchange.message = None
 
