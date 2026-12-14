@@ -97,7 +97,8 @@ Confirmations: Google asks through the SDK's elicitation callback. The callback
 answers only what the call's `confirm` mode allows (`once` → ALLOW_ONCE,
 `always` → ALLOW_TOOL_ALWAYS, and only when Google offers that choice);
 otherwise it returns ErrorData, the SDK stops without sending any answer, and
-the call raises ConfirmationRequired with the choices Google offered.
+the call raises ConfirmationRequired with the choices Google offered, unless
+the write is already under way (rule 2): then it is unconfirmed.
 
 The bearer of the call never reaches a text. Google or the SDK can quote the
 access token a call was made with, so every text of theirs that goes into an
