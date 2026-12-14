@@ -1958,13 +1958,17 @@ def test_a_resuming_get_the_sdk_does_not_read_is_not_read(profile, texts, google
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
-def test_a_200_resuming_a_201_stream_is_the_outcome(profile, google, client, kind):
-    """The answer is judged with the status of the GET that carried it."""
+def test_a_200_resuming_a_201_stream_settles_nothing(profile, texts, google, client, kind):
+    """A completed result needs a 200 on the POST as well as on the GET
+    that carried it."""
     _resume(google, 201, kind)
     if kind == "read":
-        assert run(client.call(profile.listing, {})) == _LABELS_RESULT
+        with pytest.raises(GoogleUnavailable) as info:
+            run(client.call(profile.listing, {}))
+        assert str(info.value) == texts.mcp_unreadable
     else:
-        assert run(client.call(profile.write, dict(_SEND))) == _SENT_RESULT
+        with pytest.raises(GoogleWriteUnconfirmed):
+            run(client.call(profile.write, dict(_SEND)))
 
 
 @pytest.mark.parametrize("again_status", [201, 202])

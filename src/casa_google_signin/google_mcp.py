@@ -25,8 +25,8 @@ and takes the answer there; the record keeps that answer as the call's (see
    (it may be empty), an `isError` that is absent or a boolean, and a
    `resultType` that is absent or `complete`. What a result must hold beyond
    that is the plugin's to judge. A 202, any other 2xx, or a result beside
-   an `error` is no completed result. The status is that of the response
-   that carried the answer: the POST, or the GET that resumed its stream.
+   an `error` is no completed result. When the answer came on the GET that
+   resumed the call's stream, both the POST and that GET must be a 200.
    (Google's 401 carries a JSON-RPC `result` with `isError: true`; it is a
    401, not a tool error.)
 2. A result only the SDK read: for a writing tool, unconfirmed, with the
@@ -186,8 +186,9 @@ class _Exchange:
     """One POST as the hooks saw it. `status` stays None while no response
     came (timeout, dropped connection); `message` is the parsed JSON-RPC
     response, or None when the body could not be read as one. The answer
-    to a call can also come on a GET that resumes its stream; `status` and
-    `message` are then that GET's."""
+    to a call can also come on a GET that resumes its stream; `message` is
+    then that GET's answer, and `status` the GET's when the POST's was
+    200."""
     request: Any
     method: str | None
     status: int | None = None
@@ -287,8 +288,9 @@ async def _read_resumed(exchange: _Exchange, response: httpx2.Response) -> None:
     stream's last event, when the POST's stream ends without an answer, and
     takes the first answer on it as the answer to the call. It reads only a
     2xx with an event stream; any other answer leaves the call unanswered,
-    and so it leaves the record. The answer is kept with the status of the
-    GET that carried it: a completed result needs a 200 there."""
+    and so it leaves the record. A POST answered 200 takes the status of
+    the GET that carried the answer; any other keeps its own. So a completed
+    result needs a 200 on both."""
     media_type = response.headers.get("content-type", "").partition(";")[0]
     if not response.is_success or media_type.strip().lower() != "text/event-stream":
         return
@@ -298,7 +300,9 @@ async def _read_resumed(exchange: _Exchange, response: httpx2.Response) -> None:
     except Exception:
         return
     if message is not None:
-        exchange.status, exchange.message = response.status_code, message
+        exchange.message = message
+        if exchange.status == 200:
+            exchange.status = response.status_code
 
 
 def _without(token: str, text: str) -> str:

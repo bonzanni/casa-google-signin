@@ -30,7 +30,7 @@ code (Google Calendar, Gmail):
   after an event with an id, the SDK resumes it with a GET that names that
   event and takes the answer there; the response record now reads it the
   same way, when the GET is a 2xx event stream (the only one the SDK
-  reads), with the GET's status: a completed result needs a 200 there. A
+  reads): a completed result needs a 200 on both the POST and the GET. A
   write whose completed result came on such a GET is now settled by the
   record, also when the SDK's listing of the tools or its validation of
   the result fails afterwards. 0.2.0 kept only the POST and had such a
