@@ -58,8 +58,9 @@ From here the last `tools/call` exchange of the attempt decides alone:
    is exactly `RESOURCE_EXHAUSTED`: quota. Nothing else in the error counts:
    its message and the rest of its `data` can quote what the request held.
    What Google said (the error's message, or the text of the error result a
-   429 carries) goes into the sentence, with the bearer replaced: it names
-   the limit, and a limit per day is not one to wait a minute for.
+   429 carries) goes into the sentence, with the bearer replaced: only that
+   can name the limit, and a limit per day is not one to wait a minute for.
+   A 429 whose body is no JSON-RPC answer is the quota without words.
 9. 5xx: unavailable, as in 6; with the flag a writing tool is unconfirmed,
    unless the answer says the request was not run (as in 10).
 10. 2xx or 3xx for a writing tool, unless the answer says the request was not
@@ -341,9 +342,9 @@ def _completed(exchange: _Exchange) -> dict | None:
 
 
 def _quota_text(texts, token: str, said: str) -> str:
-    """The sentence for a request limit. Google's words name the limit (per
-    minute, per day), and nothing else in the answer does: they are passed
-    on, with the bearer replaced, whenever Google gave any."""
+    """The sentence for a request limit. Only Google's words can name the
+    limit (per minute, per day): they are passed on, with the bearer
+    replaced, whenever a JSON-RPC answer carried any."""
     said = _without(token, said).strip()
     return texts.mcp_quota_said.format(detail=said) if said else texts.mcp_quota
 

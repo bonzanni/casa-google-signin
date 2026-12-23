@@ -19,8 +19,9 @@ code:
   'Requests per day' of service 'drivemcp.googleapis.com' for consumer
   'project_number:...'". 0.3.0 dropped the words, so nothing told the limit
   of a minute from the limit of a day.
-- `Texts.mcp_quota`, now the sentence for a refusal without words, and the
-  new sentence both say how the two limits differ: one per minute lifts
+- `Texts.mcp_quota`, now the sentence for a refusal without words (an
+  empty body, or one that is no JSON-RPC answer), and the new sentence both
+  say how the two limits differ: one per minute lifts
   within a minute, one per day at midnight Pacific Time, and no try before
   then can work. "Try again later." is gone from it. A plugin whose tests
   hold the old sentence, or build a `GoogleQuotaExceeded` from

@@ -191,8 +191,8 @@ class Texts:
     mcp_dead: str             # {detail}
     mcp_client: str           # {detail}
     mcp_refresh_later: str    # {detail}
-    mcp_quota: str            # Google gave no words
-    mcp_quota_said: str       # {detail}: Google's words, which name the limit
+    mcp_quota: str            # no words of Google's could be read
+    mcp_quota_said: str       # {detail}: Google's words, which can name the limit
     mcp_tool_error: str
     mcp_no_answer: str        # {detail}
     mcp_unavailable: str      # {status}
@@ -299,7 +299,7 @@ class Texts:
         # How every sentence that rejects one sign-in attempt ends.
         check = f"Run {setup} to check the connection: it says whether another sign-in is needed."
         check_ = _escape(check)
-        # Google's MCP servers have both; only Google's words say which one
+        # Google's MCP servers have both; only Google's words can say which one
         # a refusal is about, and a caller that takes a daily limit for a
         # short one waits and tries again to no end.
         limits = ("A limit per minute lifts within a minute. A limit per day lifts at midnight "
@@ -332,11 +332,11 @@ class Texts:
                 f"Could not refresh the {product_} sign-in right now ({{detail}}). "
                 "Try again shortly."),
             mcp_quota=(
-                f"Google's request limit for {product} was reached, and Google did not say "
-                f"which one. {limits}"),
+                f"Google's request limit for {product} was reached, and nothing readable in "
+                f"its answer says which one. {limits}"),
             mcp_quota_said=(
                 f"Google's request limit for {product_} was reached. {limits} "
-                "Google said: {detail}"),
+                "Google's words: {detail}"),
             mcp_tool_error=f"Google's {server} server reported an error.",
             mcp_no_answer=f"Google's {server_} server did not answer ({{detail}}).",
             mcp_unavailable=f"Google's {server_} server is unavailable (HTTP {{status}}).",
