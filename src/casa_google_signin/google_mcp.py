@@ -344,7 +344,8 @@ def _completed(exchange: _Exchange) -> dict | None:
 def _quota_text(texts, token: str, said: str) -> str:
     """The sentence for a request limit. Only Google's words can name the
     limit (per minute, per day): they are passed on, with the bearer
-    replaced, whenever a JSON-RPC answer carried any."""
+    replaced and without the blanks around them, whenever a JSON-RPC answer
+    carried any."""
     said = _without(token, said).strip()
     return texts.mcp_quota_said.format(detail=said) if said else texts.mcp_quota
 

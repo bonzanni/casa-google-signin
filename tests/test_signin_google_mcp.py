@@ -1020,12 +1020,15 @@ def test_a_429_whose_body_is_no_answer_is_the_quota_without_words(profile, texts
     assert str(info.value) == texts.mcp_quota
 
 
-def test_quota_words_that_are_only_blanks_count_as_none(profile, texts, google, client):
+@pytest.mark.parametrize("message,said", [("  \n", ""), ("  daily quota\n", "daily quota")],
+                         ids=["only-blanks", "blanks-around-words"])
+def test_quota_words_come_without_the_blanks_around_them(profile, texts, google, client, message, said):
+    """The words end the sentence: blanks around them are dropped, and words that are only blanks are none."""
     google.fault("tools/call", "status", status=429, body=lambda request_id: json.dumps({
-        "jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": "  \n"}}).encode())
+        "jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": message}}).encode())
     with pytest.raises(GoogleQuotaExceeded) as info:
         run(client.call(profile.listing, {}))
-    assert str(info.value) == texts.mcp_quota
+    assert str(info.value) == _quota(texts, said)
 
 
 # Where an error can name the quota without being Google's quota refusal:
