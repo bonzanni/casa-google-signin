@@ -171,7 +171,7 @@ the package names:
 |---|---|
 | `ConfirmationRequired` | Google asked for a confirmation this call may not answer. `choices` lists what Google offered. |
 | `GoogleSignInNeeded` | The grant is dead, its OAuth client was refused, it lacks a configured scope, or Google refused the token twice. |
-| `GoogleQuotaExceeded` | Google's MCP server answered 429, or an error naming `RESOURCE_EXHAUSTED`. |
+| `GoogleQuotaExceeded` | Google's MCP server answered 429, or an error naming `RESOURCE_EXHAUSTED`. The text carries Google's own words when it gave any (`Texts.mcp_quota_said`): they name the limit, per minute or per day, and nothing else in the answer does. |
 | `GoogleUnavailable` | Google's MCP server did not answer, answered 5xx or gave a reading tool an answer nobody could read; or a refresh of the token settled nothing: the token endpoint gave no answer, was busy or failing (429, 5xx), or gave an answer that names no error. |
 | `GoogleWriteUnconfirmed` | A tool of `McpConfig.maybe_done_tools` got an answer that does not say whether the change was made. The text is `McpConfig.unconfirmed_text`. |
 | `GoogleToolError` | Google refused the call, or the tool answered with an error. |

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0
+
+Nothing on disk changes. One text changes and one is new.
+
+What changes for a plugin that takes this release without changing its own
+code:
+
+- A request-limit refusal (`GoogleQuotaExceeded`) carries Google's own
+  words when it gave any: the message of the JSON-RPC error, the text of
+  the error result that names `RESOURCE_EXHAUSTED`, or the text of the
+  error result a 429 carries. The bearer is replaced in them, as in every
+  text. The new `Texts.mcp_quota_said` holds the sentence, with
+  `{detail}` for the words. Measured on 2026-12-23 against Google's Drive
+  server, with a Cloud project's 5,000 requests of the day used up: an HTTP
+  429 with no `Retry-After` header, whose body is an error result that
+  reads "Quota exceeded for quota metric 'Daily Free Requests' and limit
+  'Requests per day' of service 'drivemcp.googleapis.com' for consumer
+  'project_number:...'". 0.3.0 dropped the words, so nothing told the limit
+  of a minute from the limit of a day.
+- `Texts.mcp_quota`, now the sentence for a refusal without words, and the
+  new sentence both say how the two limits differ: one per minute lifts
+  within a minute, one per day at midnight Pacific Time, and no try before
+  then can work. "Try again later." is gone from it. A plugin whose tests
+  hold the old sentence, or build a `GoogleQuotaExceeded` from
+  `texts.mcp_quota` to stand for Google's refusal, changes those tests.
+- Which answers are a request-limit refusal is unchanged, and so is the
+  rule that the call is made once.
+
 ## 0.3.0
 
 Nothing on disk changes, and no text changes.
