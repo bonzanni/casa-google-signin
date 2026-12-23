@@ -958,21 +958,77 @@ def _result_exhausted(request_id):
         "isError": True, "resultType": "complete"}}).encode()
 
 
-@pytest.mark.parametrize("status,body", [
-    (429, b""),
-    (200, _jsonrpc_exhausted),
-    (403, _jsonrpc_exhausted),
-    (200, _result_exhausted),
-], ids=["http-429", "jsonrpc-resource-exhausted", "jsonrpc-resource-exhausted-on-a-403",
-        "is-error-resource-exhausted"])
+# The answer Google's Drive server gave on 2026-12-23 once a Cloud project had made its 5,000 requests of
+# the day: an HTTP 429 that carries an error result, with these words (the project's number replaced).
+_DAILY = ("Quota exceeded for quota metric 'Daily Free Requests' and limit 'Requests per day' of service "
+          "'drivemcp.googleapis.com' for consumer 'project_number:1234567890'.")
+
+
+def _daily_limit(request_id):
+    return json.dumps({"id": request_id, "jsonrpc": "2.0", "result": {
+        "content": [{"text": _DAILY, "type": "text"}],
+        "isError": True, "resultType": "complete"}}).encode()
+
+
+def _quota(texts, said=""):
+    """The sentence for a request limit: with Google's words when it gave any."""
+    return texts.mcp_quota_said.format(detail=said) if said else texts.mcp_quota
+
+
+@pytest.mark.parametrize("status,body,said", [
+    (429, b"", ""),
+    (429, _daily_limit, _DAILY),
+    (200, _jsonrpc_exhausted, "Quota exceeded"),
+    (403, _jsonrpc_exhausted, "Quota exceeded"),
+    (200, _result_exhausted, "RESOURCE_EXHAUSTED: quota"),
+], ids=["http-429", "http-429-with-the-daily-limit", "jsonrpc-resource-exhausted",
+        "jsonrpc-resource-exhausted-on-a-403", "is-error-resource-exhausted"])
 def test_quota_exhausted_says_the_limit_was_reached(profile, texts, google, endpoint,
-                                                    client, status, body):
+                                                    client, status, body, said):
+    """With Google's own words when it gave any: only they can name the limit, and only the name says
+    whether a minute's wait can help."""
     google.fault("tools/call", "status", status=status, body=body)
     with pytest.raises(GoogleQuotaExceeded) as info:
         run(client.call(profile.listing, {}))
-    assert str(info.value) == texts.mcp_quota
+    assert str(info.value) == _quota(texts, said)
+    assert said in str(info.value)
     assert len(google.calls()) == 1
     assert len(endpoint.minted) == 1
+
+
+def test_the_two_quota_sentences_say_how_the_limits_differ(texts):
+    """A caller that waits half a minute and tries again never gets past a daily limit: both sentences say
+    which limit lifts when."""
+    for text in (texts.mcp_quota, texts.mcp_quota_said):
+        assert "A limit per minute lifts within a minute." in text
+        assert "A limit per day lifts at midnight Pacific Time" in text
+        assert "no try before then can work" in text
+        assert "Try again later" not in text
+    assert texts.mcp_quota_said.endswith("Google's words: {detail}")
+    # An answer nobody could read (a page, plain text) may have named the limit: the sentence for it
+    # does not say Google kept silent.
+    assert "nothing readable in its answer says which one" in texts.mcp_quota
+
+
+@pytest.mark.parametrize("body", [b"Daily quota exceeded: requests per day", b"<html>429</html>", b"{"],
+                         ids=["plain-text", "a-page", "broken-json"])
+def test_a_429_whose_body_is_no_answer_is_the_quota_without_words(profile, texts, google, client, body):
+    """Only a JSON-RPC answer is read for words. Whatever else a 429 carries is not passed on."""
+    google.fault("tools/call", "status", status=429, body=body)
+    with pytest.raises(GoogleQuotaExceeded) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value) == texts.mcp_quota
+
+
+@pytest.mark.parametrize("message,said", [("  \n", ""), ("  daily quota\n", "daily quota")],
+                         ids=["only-blanks", "blanks-around-words"])
+def test_quota_words_come_without_the_blanks_around_them(profile, texts, google, client, message, said):
+    """The words end the sentence: blanks around them are dropped, and words that are only blanks are none."""
+    google.fault("tools/call", "status", status=429, body=lambda request_id: json.dumps({
+        "jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": message}}).encode())
+    with pytest.raises(GoogleQuotaExceeded) as info:
+        run(client.call(profile.listing, {}))
+    assert str(info.value) == _quota(texts, said)
 
 
 # Where an error can name the quota without being Google's quota refusal:
@@ -1664,7 +1720,7 @@ def test_a_quota_error_on_a_2xx_is_still_the_quota_for_a_write(profile, texts, g
     google.fault("tools/call", "status", status=200, body=_jsonrpc_exhausted)
     with pytest.raises(GoogleQuotaExceeded) as info:
         run(client.call(profile.write, dict(_SEND)))
-    assert str(info.value) == texts.mcp_quota
+    assert str(info.value) == _quota(texts, "Quota exceeded")
 
 
 # ── Was the request ever sent ──────────────────────────────────────────────
@@ -2582,7 +2638,8 @@ def test_a_bearer_that_is_part_of_googles_word_for_quota_does_not_hide_the_quota
     client = _bearing(profile, google, leak_guard, token="EXHAUSTED")
     with pytest.raises(GoogleQuotaExceeded) as info:
         run(client.call(profile.listing, {}))
-    assert type(info.value) is GoogleQuotaExceeded and str(info.value) == texts.mcp_quota
+    assert type(info.value) is GoogleQuotaExceeded
+    assert str(info.value) == _quota(texts, f"RESOURCE_{PLACEHOLDER}: quota")
     assert [c["auth"] for c in google.calls()] == ["Bearer EXHAUSTED"]
     _holds_no_bearer(info.value, leak_guard, token="EXHAUSTED")
 

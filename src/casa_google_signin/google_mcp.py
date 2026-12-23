@@ -57,6 +57,10 @@ From here the last `tools/call` exchange of the attempt decides alone:
 8. 429, or a JSON-RPC error alone (no `result` beside it) whose `data.status`
    is exactly `RESOURCE_EXHAUSTED`: quota. Nothing else in the error counts:
    its message and the rest of its `data` can quote what the request held.
+   What Google said (the error's message, or the text of the error result a
+   429 carries) goes into the sentence, with the bearer replaced: only that
+   can name the limit, and a limit per day is not one to wait a minute for.
+   A 429 whose body is no JSON-RPC answer is the quota without words.
 9. 5xx: unavailable, as in 6; with the flag a writing tool is unconfirmed,
    unless the answer says the request was not run (as in 10).
 10. 2xx or 3xx for a writing tool, unless the answer says the request was not
@@ -337,6 +341,15 @@ def _completed(exchange: _Exchange) -> dict | None:
     return None
 
 
+def _quota_text(texts, token: str, said: str) -> str:
+    """The sentence for a request limit. Only Google's words can name the
+    limit (per minute, per day): they are passed on, with the bearer
+    replaced and without the blanks around them, whenever a JSON-RPC answer
+    carried any."""
+    said = _without(token, said).strip()
+    return texts.mcp_quota_said.format(detail=said) if said else texts.mcp_quota
+
+
 def _error_alone(message: dict | None) -> dict | None:
     """The JSON-RPC `error` member of an answer that holds no `result`."""
     if not isinstance(message, dict) or "result" in message:
@@ -514,7 +527,7 @@ class GoogleMcp:
             # what goes into the exception.
             said = _text(result)
             if "RESOURCE_EXHAUSTED" in said:
-                raise GoogleQuotaExceeded(texts.mcp_quota)
+                raise GoogleQuotaExceeded(_quota_text(texts, token, said))
             raise GoogleToolError(_without(token, said) or texts.mcp_tool_error)
         structured = result.get("structuredContent")
         if isinstance(structured, dict):
@@ -567,7 +580,7 @@ class GoogleMcp:
         if last.status == 401:
             return _UNAUTHORIZED
         if last.status == 429 or _quota(_error_alone(last.message)):
-            raise GoogleQuotaExceeded(texts.mcp_quota)
+            raise GoogleQuotaExceeded(_quota_text(texts, token, _message_text(last.message)))
         if last.status >= 500:
             if unanswered and not _says_not_run(last.message):
                 raise GoogleWriteUnconfirmed(mcp.unconfirmed_text)
